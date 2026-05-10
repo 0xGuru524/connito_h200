@@ -25,9 +25,8 @@ from connito.shared.checkpoints import (
     select_best_checkpoint,
 )
 from connito.shared.config import MinerConfig, ValidatorConfig, WorkerConfig
-from connito.shared.hf_distribute import download_checkpoint_from_hf
+from connito.shared.hf_distribute import download_expert_shards_from_hf, expert_shard_filename_candidates
 from connito.shared.cycle import (
-    PhaseNames,
     get_blocks_from_previous_phase_from_api,
     get_validator_seed_from_commit,
 )
@@ -44,39 +43,29 @@ from connito.shared.schema import verify_message
 logger = structlog.get_logger(__name__)
 
 
-def _build_download_targets(expert_group_ids: list[int | str]) -> list[tuple[int | str, str]]:
-    targets: list[tuple[int | str, str]] = []
-    for expert_group_id in expert_group_ids:
-        if isinstance(expert_group_id, int):
-            targets.append((expert_group_id, f"model_expgroup_{expert_group_id}.pt"))
-        elif expert_group_id == "shared":
-            targets.append((expert_group_id, "model_shared.pt"))
-        else:
-            logger.warning("Invalid expert_group_id, skipping", expert_group_id=expert_group_id)
-    return targets
-
-
-def _clear_download_targets(out_folder: Path, filenames: list[str]) -> None:
-    for filename in filenames:
-        (out_folder / filename).unlink(missing_ok=True)
+def _clear_expert_shard_candidates(out_folder: Path, expert_group_ids: list[int | str]) -> None:
+    for egid in expert_group_ids:
+        for fname in expert_shard_filename_candidates(egid):
+            (out_folder / fname).unlink(missing_ok=True)
 
 
 def _download_checkpoint_from_hf_with_timeout(
     *,
     repo_id: str,
     revision: str,
-    filenames: list[str],
+    expert_group_ids: list[int | str],
     dest_dir: Path,
     token_env_var: str | None,
     timeout_sec: float | None,
 ) -> None:
+    tev = token_env_var or "HF_TOKEN"
     if timeout_sec is None:
-        download_checkpoint_from_hf(
+        download_expert_shards_from_hf(
             repo_id=repo_id,
             revision=revision,
-            filenames=filenames,
+            expert_group_ids=expert_group_ids,
             dest_dir=dest_dir,
-            token_env_var=token_env_var,
+            token_env_var=tev,
         )
         return
 
@@ -86,12 +75,13 @@ def _download_checkpoint_from_hf_with_timeout(
     # worker to unwind whenever its OS socket eventually closes.
     ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hf-chain-dl")
     future = ex.submit(
-        download_checkpoint_from_hf,
-        repo_id=repo_id,
-        revision=revision,
-        filenames=filenames,
-        dest_dir=dest_dir,
-        token_env_var=token_env_var,
+        download_expert_shards_from_hf,
+        repo_id,
+        revision,
+        expert_group_ids,
+        dest_dir,
+        None,
+        tev,
     )
     try:
         future.result(timeout=timeout_sec)
@@ -261,9 +251,8 @@ def load_model(
 ) -> tuple[nn.Module, dict]:
     """
     Main entry point used by miners (and potentially validator itself).
-    1) Ask the chain for an active validator endpoint.
-    2) If available, ping and fetch current model.
-    3) Else, initialize a default model.
+    Pulls newer checkpoints from chain/HF when available, then loads weights from disk.
+    Miners never block on the Distribute phase here — fetch runs immediately at startup.
     """
     # download new model from chain into file
 
@@ -271,6 +260,22 @@ def load_model(
         current_checkpoint = select_best_checkpoint(
             primary_dir=config.ckpt.validator_checkpoint_path,
             secondary_dir=config.ckpt.checkpoint_path,
+            resume=config.ckpt.resume_from_ckpt,
+        )
+
+    # Miner cold start: no globalver_* dirs — still fetch chain/HF immediately (no Distribute wait).
+    # ``fetch_model_from_chain_validator(..., current_model_meta=None)`` pulls the latest commits.
+    if (
+        getattr(config, "role", None) == "miner"
+        and bool(get_nested_attr(config, "ckpt.resume_from_ckpt", True))
+        and current_checkpoint is None
+    ):
+        logger.info(
+            "Miner cold start: no checkpoint on disk; fetching latest validator weights "
+            "from chain/HF immediately (no phase wait)",
+            validator_checkpoint_path=str(Path(config.ckpt.validator_checkpoint_path).resolve()),
+            miner_checkpoint_path=str(Path(config.ckpt.checkpoint_path).resolve()),
+            runtime_root=str(Path(config.run.root_path).resolve()),
         )
 
     fetch_model_from_chain_validator(
@@ -279,7 +284,7 @@ def load_model(
         subtensor=subtensor,
         wallet=wallet,
         expert_group_ids=[config.task.exp.group_id],
-        expert_group_assignment=expert_manager.expert_group_assignment
+        expert_group_assignment=expert_manager.expert_group_assignment,
     )
 
     return get_model_from_checkpoint(rank=rank, config=config, expert_manager=expert_manager, partial=partial, checkpoint_device=checkpoint_device)
@@ -303,7 +308,7 @@ def fetch_model_from_chain_validator(
     source be one of the assignment validators.
 
     When ``download_timeout_sec`` is set, each per-checkpoint
-    ``download_checkpoint_from_hf`` call is bounded by that wall clock and a
+    ``download_expert_shards_from_hf`` call is bounded by that wall clock and a
     timeout is treated as a download failure (retried/skipped to the next
     candidate by the existing retry budget).
     """
@@ -364,9 +369,13 @@ def fetch_model_from_chain_validator(
                 )
                 out_folder.mkdir(parents=True, exist_ok=True)
 
-                targets = _build_download_targets(expert_group_ids)
-                filenames = [filename for _, filename in targets]
-                if not filenames:
+                shard_ids: list[int | str] = []
+                for egid in expert_group_ids:
+                    if isinstance(egid, int) or egid == "shared":
+                        shard_ids.append(egid)
+                    else:
+                        logger.warning("Invalid expert_group_id, skipping", expert_group_id=egid)
+                if not shard_ids:
                     continue
 
                 if not (chain_checkpoint.hf_repo_id and chain_checkpoint.hf_revision):
@@ -377,19 +386,19 @@ def fetch_model_from_chain_validator(
                     )
                     continue
 
-                _clear_download_targets(out_folder, filenames)
+                _clear_expert_shard_candidates(out_folder, shard_ids)
 
                 try:
                     _download_checkpoint_from_hf_with_timeout(
                         repo_id=chain_checkpoint.hf_repo_id,
                         revision=chain_checkpoint.hf_revision,
-                        filenames=filenames,
+                        expert_group_ids=shard_ids,
                         dest_dir=out_folder,
                         token_env_var=config.hf.token_env_var,
                         timeout_sec=download_timeout_sec,
                     )
                 except FuturesTimeoutError:
-                    # The thread running download_checkpoint_from_hf cannot be
+                    # The thread running HF download cannot be
                     # killed from Python — it stays orphaned until the OS-level
                     # socket times out — but the main loop is freed and moves
                     # on to the next candidate / retry, which is the whole

@@ -230,3 +230,33 @@ def public_multiaddrs(maddrs: Iterable) -> List:
             out.append(ma)
 
     return out
+
+
+def resolve_lr_schedule_steps(sched: Any) -> tuple[int, int]:
+    """Return ``(num_warmup_steps, num_training_steps)`` for cosine decay with warmup.
+
+    When ``sched.warmup_auto`` is True, warmup length is derived from
+    ``sched.cosine_total_steps`` (fallback: ``sched.total_steps``) using
+    ``warmup_ratio``, clamped by ``warmup_steps_floor`` / ``warmup_steps_cap``.
+    When False, ``sched.warmup_steps`` is used (legacy manual mode).
+
+    ``cosine_total_steps`` should be set short for subnet miners so most of a brief
+    train phase runs outside the cosine tail—see miner config defaults.
+    """
+    total_steps = int(getattr(sched, "total_steps", 88_000))
+    cosine_raw = getattr(sched, "cosine_total_steps", None)
+    cosine_T = int(cosine_raw) if cosine_raw is not None else total_steps
+    cosine_T = max(cosine_T, 2)
+
+    warmup_auto = bool(getattr(sched, "warmup_auto", True))
+    if warmup_auto:
+        ratio = float(getattr(sched, "warmup_ratio", 0.06))
+        cap = int(getattr(sched, "warmup_steps_cap", 48))
+        floor = int(getattr(sched, "warmup_steps_floor", 12))
+        target = int(round(cosine_T * ratio))
+        w = max(floor, min(cap, target))
+    else:
+        w = int(getattr(sched, "warmup_steps", 0))
+
+    w = max(0, min(w, cosine_T - 1))
+    return w, cosine_T

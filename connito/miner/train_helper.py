@@ -6,7 +6,6 @@ from typing import Any
 import torch
 
 from connito.shared.config import MinerConfig, ValidatorConfig
-from connito.shared.expert_manager import get_weight_sum
 
 # Configure the basic logging setup
 logger = logging.getLogger(__name__)
@@ -118,7 +117,6 @@ def free_cuda_models(
 
 def get_status(
     config: MinerConfig | ValidatorConfig,
-    model: torch.nn.Module,
     step: int,
     training_time: float,
     total_training_time: float,
@@ -129,8 +127,10 @@ def get_status(
     aux_loss_batch: torch.Tensor | None | Any = None,
 ) -> dict[str, Any]:
     """
-    Build a dictionary of training metrics for monitoring and logging.
-    Times are reported in hours, throughput in tokens/second.
+    Build a dictionary of training metrics for CSV / W&B / Prometheus.
+
+    Intentionally avoids model-wide scans (no parameter sums); values are
+    O(1) from counters and optimizer state.
     """
 
     if inner_opt_step is None and global_opt_step is None:
@@ -142,15 +142,6 @@ def get_status(
         total_samples = inner_opt_step * total_batch_size
         total_tokens = total_samples * config.task.exp.data.sequence_length
 
-    _, expert_sum = get_weight_sum(model, shared=False)
-    if not torch.isfinite(expert_sum):
-        logger.warning("Non-finite expert parameter sum detected in get_status; substituting 0.0", step=step)
-        expert_sum = torch.tensor(0.0, dtype=torch.float32, device=expert_sum.device)
-
-    expert_sum_value = float(expert_sum.detach().cpu().item())
-
-    # Extract current learning rate (assume one param group or take first)
-
     metrics: dict[str, Any] = {
         "step": step,
         "inner_opt_step": inner_opt_step,
@@ -158,7 +149,6 @@ def get_status(
         "lr": (
             next(iter(group["lr"] for group in inner_optimizer.param_groups)) if inner_optimizer is not None else None
         ),
-        "param_sum": expert_sum_value,
     }
 
     if inner_opt_step is not None:
@@ -177,37 +167,24 @@ def get_status(
                 "tokens_per_second": (config.task.exp.data.sequence_length * total_batch_size) / training_time,
             }
 
-
-    if loss_batch is not None and loss_batch != 0:
-        if aux_loss_batch is not None and aux_loss_batch != 0:
-            metrics = metrics | {
-                "loss": float(loss_batch.item() - aux_loss_batch.item()),
-                "perplexity": float(torch.exp(loss_batch - aux_loss_batch).item()),
-                "aux_loss": float(aux_loss_batch.item()),
-            }
+    if loss_batch is not None:
+        if torch.is_tensor(loss_batch):
+            lb = float(loss_batch.detach().item())
         else:
-            metrics = metrics | {
-                "loss": float(loss_batch.item()),
-                "perplexity": float(torch.exp(loss_batch).item()),
-            }
-            
-    # Injection: System/Training Tracking Details
+            lb = float(loss_batch)
+        ab = 0.0
+        if aux_loss_batch is not None:
+            if torch.is_tensor(aux_loss_batch):
+                ab = float(aux_loss_batch.detach().item())
+            else:
+                ab = float(aux_loss_batch)
+        if abs(ab) > 1e-12:
+            metrics = metrics | {"loss": lb - ab, "aux_loss": ab}
+        else:
+            metrics = metrics | {"loss": lb}
+
     if hasattr(config, "task") and hasattr(config.task, "expert_group_name"):
         metrics["expert_group_name"] = config.task.expert_group_name
-        
-    if hasattr(config, "local_par") and hasattr(config.local_par, "gradient_accumulation_steps"):
-        metrics["gradient_accumulation_steps"] = config.local_par.gradient_accumulation_steps
-        
-    # Attempt to calculate simple grad norm on the fly safely 
-    try:
-        total_norm = 0.0
-        for p in model.parameters():
-            if p.grad is not None:
-                param_norm = p.grad.detach().data.norm(2)
-                total_norm += param_norm.item() ** 2
-        metrics["grad_norm"] = total_norm ** 0.5
-    except Exception as e:
-        pass
-        
+
     return metrics
 

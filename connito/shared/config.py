@@ -33,6 +33,31 @@ def is_running_in_docker() -> bool:
     return Path("/.dockerenv").exists()
 
 
+def docker_runtime_root_path() -> Path:
+    """Where checkpoints/metrics live when ``/.dockerenv`` is present.
+
+    Precedence:
+    1. ``CONNITO_ROOT_PATH`` — absolute path to repo checkout (recommended with miner.sh).
+    2. ``/data`` if it looks like the repo (compose mount).
+    3. ``find_project_root()`` — e.g. repo under ``/root/Connito`` without a ``/data`` mount.
+    """
+    raw = os.environ.get("CONNITO_ROOT_PATH", "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+
+    data = Path("/data")
+    markers = ("pyproject.toml", "requirements.txt", ".git")
+    if data.is_dir() and any((data / m).exists() for m in markers):
+        return data.resolve()
+
+    repo = find_project_root()
+    logger.info(
+        "Docker: /data is not the Connito repo mount — using detected project root",
+        root_path=str(repo),
+    )
+    return repo
+
+
 def find_project_root(start: Path | None = None) -> Path:
     """Walk up until we see a repo/config marker."""
     start = (start or Path(".")).expanduser().resolve(strict=True)
@@ -197,6 +222,8 @@ class ModelCfg(BaseConfig):
     torch_compile: bool = False
     # Passed to torch.compile when torch_compile is True (e.g. "reduce-overhead", "max-autotune").
     torch_compile_mode: str | None = None
+    # Synthetic forward+backward passes before the training loop so compilation settles without burning LR warmup_steps.
+    torch_compile_warmup_iters: int = Field(default=3, ge=0)
     attn_implementation: str = "sdpa"
     precision: str = "fp16-mixed"
     device: str = "cuda"
@@ -240,6 +267,8 @@ class DataCfg(BaseConfig):
     pin_memory: bool = True
     # StatefulDataLoader prefetch; ignored when num_workers == 0.
     prefetch_factor: int | None = 2
+    # Keep worker processes alive between epochs (helps streaming Iterable pipelines).
+    persistent_workers: bool = True
 
     @model_validator(mode="after")
     def _validate_dataset_sources(self):
@@ -287,7 +316,9 @@ class ParallelismCfg(BaseConfig):
     reload_on_model_io_event: bool = True
     # Fallback: poll checkpoints every N inner steps; 0 disables polling (event-only).
     reload_check_interval: int = Field(default=1, ge=0)
-    model_io_heartbeat_interval_sec: PositiveFloat = 10.0
+    model_io_heartbeat_interval_sec: PositiveFloat = 45.0
+    # Legacy: model_io heartbeat no longer calls the cycle API; field ignored.
+    model_io_heartbeat_phase_refresh_every: PositiveInt = 5
     reload_only_in_train_phase: bool = False
 
     @staticmethod
@@ -300,8 +331,26 @@ class ParallelismCfg(BaseConfig):
 
 class ScheduleCfg(BaseConfig):
     _LOCKED_FIELDS: ClassVar[frozenset[str]] = frozenset({"total_steps"})
-    warmup_steps: int = 0
+    # Used only when warmup_auto is False (fixed warmup). Ignored when warmup_auto is True — use ratio/floor/cap instead.
+    warmup_steps: int = Field(default=0, ge=0)
     total_steps: PositiveInt = 88_000
+    # Cosine LR horizon. When None, miners derive a compact default (see MinerConfig); else falls back to total_steps.
+    cosine_total_steps: PositiveInt | None = None
+    # When True, warmup = clamp(round(cosine_total_steps * warmup_ratio), floor, cap). warmup_steps is ignored.
+    warmup_auto: bool = True
+    warmup_ratio: float = Field(default=0.06, ge=0.01, le=0.9)
+    # Max warmup steps in auto mode; use 0 with warmup_steps_floor 0 for no warmup without disabling warmup_auto.
+    warmup_steps_cap: int = Field(default=48, ge=0)
+    warmup_steps_floor: int = Field(default=12, ge=0)
+
+    @model_validator(mode="after")
+    def _schedule_caps(self):
+        if self.warmup_steps_floor > self.warmup_steps_cap:
+            raise ValueError(
+                "sched.warmup_steps_floor cannot exceed sched.warmup_steps_cap "
+                f"({self.warmup_steps_floor} > {self.warmup_steps_cap})"
+            )
+        return self
 
 
 class CheckpointCfg(BaseConfig):
@@ -315,12 +364,15 @@ class CheckpointCfg(BaseConfig):
     validator_checkpoint_path: Path = Path("validator_checkpoint")
     # Written by model_io after a successful validator download; train watches this file.
     model_update_event_filename: str = "model_update_event.json"
-    # Periodic liveness / observability file written by model_io (global_version + chain phase).
+    # Legacy filename; model_io heartbeat logs only (no JSON heartbeat file).
     model_io_heartbeat_filename: str = "model_io_heartbeat.json"
     # Flush a checkpoint when MinerCommit1 is imminent so progress is not lost vs sparse checkpoint_interval.
     pre_commit_checkpoint_enabled: bool = True
     pre_commit_checkpoint_blocks_before: int = Field(default=5, ge=0)
-    pre_commit_checkpoint_poll_interval_sec: PositiveFloat = 12.0
+    pre_commit_checkpoint_poll_interval_sec: PositiveFloat = 45.0
+    # StatefulDataLoader iterator checkpoints: HF streaming + multiprocessing often fails to resume
+    # (torchdata ValueError: last_yielded_worker_id does not match). Miners default false — fresh iterator.
+    resume_dataloader_iterator: bool = False
     # Legacy compatibility knob. Miner checkpoint downloads pull from HF only,
     # but older configs may still include this field.
     download_concurrency: PositiveInt = 1
@@ -387,8 +439,8 @@ class LoggingCfg(BaseConfig):
     metric_interval: PositiveInt | None = None
     # Log micro-batch loss every N dataloader steps (1 = every micro-batch).
     batch_loss_log_interval: PositiveInt = 25
-    # Cap miner-side periodic evaluate_model batches (same train stream); lowers latency vs default 50.
-    local_eval_max_batches: PositiveInt | None = None
+    # Cap miner-side periodic evaluate_model batches (same train stream); lowers latency vs legacy 50.
+    local_eval_max_batches: PositiveInt | None = 12
 
 
 class ValidatorCheckpointCfg(CheckpointCfg):
@@ -399,6 +451,7 @@ class ValidatorCheckpointCfg(CheckpointCfg):
     cleanup_stale_temporary_checkpoints: bool = True
     miner_submission_max_age_cycles: PositiveFloat = 1.5
     miner_submission_archive_max_files: PositiveInt = 500
+    resume_dataloader_iterator: bool = True
 
 
 class DhtCfg(BaseConfig):
@@ -407,6 +460,7 @@ class DhtCfg(BaseConfig):
 
 class OwnerCheckpointCfg(CheckpointCfg):
     base_checkpoint_path: Path = Path("checkpoints/owner")
+    resume_dataloader_iterator: bool = True
 
 
 class ExpertCfg(BaseConfig):
@@ -455,12 +509,34 @@ class WorkerConfig(BaseConfig):
         # Fill keys (best-effort)
         self._fill_wallet_data()
 
-        # When running inside Docker, override root to container mount points.
-        # The compose file mounts: repo root → /data, expert_groups → /app/expert_groups.
+        # Docker: use repo root for checkpoints unless /data is actually the mounted checkout.
+        # Set CONNITO_ROOT_PATH (miner.sh does) to force the directory that contains pyproject.toml.
         if is_running_in_docker():
-            self.run.root_path = Path("/data")
-            self.task.base_path = Path("/app/expert_groups")
-            logger.info("Docker detected — root_path set to /data")
+            self.run.root_path = docker_runtime_root_path()
+            candidates = (
+                Path("/app/expert_groups"),
+                self.run.root_path / "expert_groups",
+                find_project_root() / "expert_groups",
+            )
+            chosen: Path | None = None
+            for p in candidates:
+                if p.is_dir():
+                    chosen = p
+                    break
+            if chosen is not None:
+                self.task.base_path = chosen
+            else:
+                self.task.base_path = Path("expert_groups")
+                logger.warning(
+                    "Docker: expert_groups directory not found; using root_path/expert_groups "
+                    "(set CONNITO_ROOT_PATH to your checkout or mount expert_groups at /app/expert_groups)",
+                    tried=[str(c) for c in candidates],
+                )
+            logger.info(
+                "Docker detected — runtime root_path",
+                root_path=str(self.run.root_path),
+                expert_groups_base=str(self.task.base_path),
+            )
 
         # Derive paths
         self._refresh_paths()
@@ -817,14 +893,20 @@ class MinerConfig(WorkerConfig):
             self.local_par.gradient_accumulation_steps = max(1, int(g))
 
         goi = self.local_par.global_opt_interval
-        frac = 0.2
+        ckpt_frac = 0.35
+        metric_frac = 0.45
 
         if self.ckpt.checkpoint_interval is None:
-            self.ckpt.checkpoint_interval = max(1, round(goi * frac))
+            self.ckpt.checkpoint_interval = max(1, round(goi * ckpt_frac))
         if self.ckpt.full_validation_interval is None:
-            self.ckpt.full_validation_interval = max(1, round(goi * frac))
+            self.ckpt.full_validation_interval = max(1, round(goi * ckpt_frac))
         if self.log.metric_interval is None:
-            self.log.metric_interval = max(1, round(goi * frac))
+            self.log.metric_interval = max(1, round(goi * metric_frac))
+
+        # Match cosine horizon to total_steps so LR does not cosine-decay within a few hundred inner steps
+        # (short cosine_total_steps silently reduces effective learning rate mid-cycle).
+        if self.sched.cosine_total_steps is None:
+            self.sched.cosine_total_steps = int(self.sched.total_steps)
 
         return self
 

@@ -149,6 +149,77 @@ def upload_checkpoint_to_hf(
     return revision
 
 
+def expert_shard_filename_candidates(expert_group_id: int | str) -> list[str]:
+    """Prefer ``.safetensors`` (current default uploads), then legacy ``.pt``."""
+    if expert_group_id == "shared":
+        return ["model_shared.safetensors", "model_shared.pt"]
+    return [
+        f"model_expgroup_{expert_group_id}.safetensors",
+        f"model_expgroup_{expert_group_id}.pt",
+    ]
+
+
+def download_expert_shards_from_hf(
+    repo_id: str,
+    revision: str,
+    expert_group_ids: list[int | str],
+    dest_dir: Path,
+    token: str | None = None,
+    token_env_var: str = "HF_TOKEN",
+) -> Path:
+    """Download one file per expert group, trying ``.safetensors`` before ``.pt``."""
+    resolved_token = _resolve_token(token, token_env_var)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    for egid in expert_group_ids:
+        last_err: BaseException | None = None
+        for fname in expert_shard_filename_candidates(egid):
+            try:
+                hf_hub_download(
+                    repo_id=repo_id,
+                    revision=revision,
+                    filename=fname,
+                    local_dir=str(dest_dir),
+                    token=resolved_token,
+                )
+                logger.debug(
+                    "Downloaded HF expert shard",
+                    repo_id=repo_id,
+                    revision=revision,
+                    filename=fname,
+                    expert_group_id=egid,
+                )
+                break
+            except RepositoryNotFoundError as e:
+                raise RuntimeError(
+                    f"HF repo not found or unauthorized: {repo_id}@{revision}"
+                ) from e
+            except Exception as e:
+                last_err = e
+                logger.debug(
+                    "HF shard candidate failed",
+                    repo_id=repo_id,
+                    revision=revision,
+                    filename=fname,
+                    expert_group_id=egid,
+                    error=str(e),
+                )
+        else:
+            raise RuntimeError(
+                f"No shard found for expert_group={egid} at {repo_id}@{revision} "
+                f"(tried {expert_shard_filename_candidates(egid)})"
+            ) from last_err
+
+    logger.debug(
+        "Downloaded expert shards from HF",
+        repo_id=repo_id,
+        revision=revision,
+        expert_groups=expert_group_ids,
+        dest_dir=str(dest_dir),
+    )
+    return dest_dir
+
+
 def download_checkpoint_from_hf(
     repo_id: str,
     revision: str,

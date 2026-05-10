@@ -1,9 +1,7 @@
-import json
 import os
-import tempfile
 import threading
-import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum, auto
 from pathlib import Path
 from queue import Queue
@@ -35,7 +33,6 @@ from connito.shared.cycle import (
     PhaseNames,
     PhaseResponse,
     check_phase_expired,
-    get_phase_from_api,
     wait_till,
 )
 from connito.shared.hf_distribute import (
@@ -104,55 +101,30 @@ class FileNotReadyError(RuntimeError):
     pass
 
 
-def _atomic_write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=".model_io_hb_",
-        suffix=".tmp",
-        text=True,
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def _write_model_io_heartbeat(path: Path, config, shared_state: SharedState) -> None:
-    """Observability: current validator-synced global_version/hash + owner API phase."""
-    phase = get_phase_from_api(config)
-    with shared_state.lock:
-        gv = shared_state.current_model_version
-        gh = shared_state.current_model_hash
-    payload = {
-        "ts": time.time(),
-        "global_version": gv,
-        "model_hash": gh,
-        "phase_name": phase.phase_name if phase else None,
-        "phase": phase.model_dump(mode="json") if phase else None,
-    }
-    _atomic_write_json(path, payload)
-
-
 def _model_io_heartbeat_loop(
     config,
     shared_state: SharedState,
     stop_event: threading.Event,
+    subtensor: bittensor.Subtensor,
 ) -> None:
+    """Periodic INFO log: wall time (UTC) + chain block. No cycle owner API, no JSON file."""
     interval = float(config.local_par.model_io_heartbeat_interval_sec)
-    assert config.ckpt.checkpoint_path is not None
-    path = Path(config.ckpt.checkpoint_path) / config.ckpt.model_io_heartbeat_filename
+    logger.info(
+        "model_io_heartbeat: started",
+        interval_sec=interval,
+        note="wall_time_utc + chain block only",
+    )
     while True:
         try:
-            _write_model_io_heartbeat(path, config, shared_state)
+            try:
+                block = int(subtensor.block)
+            except Exception as e:
+                logger.warning("model_io_heartbeat: could not read chain block", error=str(e))
+                block = None
+            wall_time_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            logger.info("model_io_heartbeat", wall_time_utc=wall_time_utc, block=block)
         except Exception:
-            logger.exception("model_io_heartbeat: write failed")
+            logger.exception("model_io_heartbeat: unexpected error")
         if stop_event.wait(timeout=interval):
             break
 
@@ -493,7 +465,7 @@ def run_system(config, wallet, expert_manager, current_model_version: int = 0, c
     hb_stop = threading.Event()
     heartbeat_thread = Thread(
         target=_model_io_heartbeat_loop,
-        args=(config, shared_state, hb_stop),
+        args=(config, shared_state, hb_stop, subtensor),
         name="model-io-heartbeat",
         daemon=True,
     )

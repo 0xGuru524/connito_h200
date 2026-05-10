@@ -159,12 +159,15 @@ def test_fetch_model_does_not_issue_http_when_hf_succeeds(tmp_path):
     def fake_hf_download(**kwargs):
         dest = Path(kwargs["dest_dir"])
         dest.mkdir(parents=True, exist_ok=True)
-        for fname in kwargs["filenames"]:
-            (dest / fname).write_bytes(b"hf-bytes")
+        for egid in kwargs["expert_group_ids"]:
+            if egid == "shared":
+                (dest / "model_shared.safetensors").write_bytes(b"hf-bytes")
+            else:
+                (dest / f"model_expgroup_{egid}.safetensors").write_bytes(b"hf-bytes")
 
     with patch.object(shared_model, "build_chain_checkpoints_from_previous_phase",
                       return_value=ChainCheckpoints(checkpoints=[chain_checkpoint])), \
-         patch.object(shared_model, "download_checkpoint_from_hf", side_effect=fake_hf_download), \
+         patch.object(shared_model, "download_expert_shards_from_hf", side_effect=fake_hf_download), \
          patch.object(shared_model, "delete_old_checkpoints"), \
          patch.object(ChainCheckpoint, "validate", return_value=True), \
          patch("requests.get", side_effect=AssertionError("HTTP distribute must not happen")), \
@@ -209,7 +212,7 @@ def test_fetch_model_does_not_issue_http_when_hf_fails(tmp_path):
 
     with patch.object(shared_model, "build_chain_checkpoints_from_previous_phase",
                       return_value=ChainCheckpoints(checkpoints=[chain_checkpoint])), \
-         patch.object(shared_model, "download_checkpoint_from_hf", side_effect=RuntimeError("hf down")), \
+         patch.object(shared_model, "download_expert_shards_from_hf", side_effect=RuntimeError("hf down")), \
          patch.object(shared_model, "delete_old_checkpoints"), \
          patch.object(shared_model.time, "sleep"), \
          patch.object(ChainCheckpoint, "validate", return_value=True), \

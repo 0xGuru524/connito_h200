@@ -17,15 +17,12 @@ from connito.shared.telemetry import (
     MINER_LOCAL_STEP_RATE,
     MINER_GRAD_NORM,
     MINER_TOKENS_PER_SEC,
-    MINER_GRAD_ACCUM_STEPS,
     MOE_AUX_LOSS,
     VALIDATOR_EVAL_LOSS,
-    MINER_PERPLEXITY,
     MINER_TOTAL_TOKENS,
     MINER_TOTAL_SAMPLES,
     MINER_STEP_TIME_HOURS,
     MINER_TOTAL_TRAINING_TIME_HOURS,
-    MINER_PARAM_SUM
 )
 
 logger = logging.getLogger(__name__)
@@ -133,12 +130,8 @@ class MetricLogger:
                 MINER_TOKENS_PER_SEC.set(flat["tokens_per_second"])
             if "grad_norm" in flat and isinstance(flat["grad_norm"], (int, float)):
                 MINER_GRAD_NORM.set(flat["grad_norm"])
-            if "gradient_accumulation_steps" in flat and isinstance(flat["gradient_accumulation_steps"], (int, float)):
-                MINER_GRAD_ACCUM_STEPS.set(flat["gradient_accumulation_steps"])
             if "aux_loss" in flat and isinstance(flat["aux_loss"], (int, float)):
                 MOE_AUX_LOSS.set(flat["aux_loss"])
-            if "perplexity" in flat and isinstance(flat["perplexity"], (int, float)):
-                MINER_PERPLEXITY.set(flat["perplexity"])
             if "total_tokens" in flat and isinstance(flat["total_tokens"], (int, float)):
                 MINER_TOTAL_TOKENS.set(flat["total_tokens"])
             if "total_samples" in flat and isinstance(flat["total_samples"], (int, float)):
@@ -147,8 +140,6 @@ class MetricLogger:
                 MINER_STEP_TIME_HOURS.set(flat["inner_step_time_hours"])
             if "total_training_time_hours" in flat and isinstance(flat["total_training_time_hours"], (int, float)):
                 MINER_TOTAL_TRAINING_TIME_HOURS.set(flat["total_training_time_hours"])
-            if "param_sum" in flat and isinstance(flat["param_sum"], (int, float)):
-                MINER_PARAM_SUM.set(flat["param_sum"])
         except Exception as e:
             logger.debug(f"Failed to push stats to telemetry: {e}")
 

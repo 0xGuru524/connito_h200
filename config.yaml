@@ -38,9 +38,9 @@ ckpt:
   strict_sharding: false
   base_checkpoint_path: checkpoints/miner
   checkpoint_path: checkpoints/miner/connito_key/success_hotkey/legend3
-  checkpoint_interval: 80
-  full_validation_interval: 80
-  checkpoint_topk: 4
+  checkpoint_interval: 120
+  full_validation_interval: 120
+  checkpoint_topk: 12
   validator_checkpoint_path: checkpoints/miner/validator_checkpoint
   download_concurrency: 1
 hf:
@@ -48,8 +48,11 @@ hf:
   default_repo_name: co
   token_env_var: HF_TOKEN
 sched:
-  warmup_steps: 300
   total_steps: 88000
+  # MUST be >> inner steps per train phase, else LR decays mid-cycle and hurts val_loss improvement.
+  cosine_total_steps: 88000
+  warmup_auto: false
+  warmup_steps: 0
 log:
   log_wandb: false
   wandb_project_name: connito-miner
@@ -58,9 +61,9 @@ log:
   wandb_partial_id: []
   base_metric_path: metrics
   metric_path: metrics/legend3.csv
-  metric_interval: 120
+  metric_interval: 200
   batch_loss_log_interval: 50
-  local_eval_max_batches: 24
+  local_eval_max_batches: 12
   training_progress_interval: 1
   compute_grad_norm_metrics: false
 opt:

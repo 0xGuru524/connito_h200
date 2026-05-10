@@ -342,6 +342,9 @@ def get_dataloader(
     if num_workers > 0 and prefetch_factor is not None:
         loader_kwargs["prefetch_factor"] = int(prefetch_factor)
 
+    if num_workers > 0 and bool(getattr(config.task.exp.data, "persistent_workers", True)):
+        loader_kwargs["persistent_workers"] = True
+
     loader = StatefulDataLoader(
         tokenised_dataset,
         **loader_kwargs,

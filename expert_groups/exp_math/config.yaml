@@ -17,5 +17,9 @@ data:
   sequence_length: 4096
   world_size: 10
   rank: 1
-  num_workers: 4
+  # Feed GPU without larger micro-batch (OOM at 16). Lower num_workers if RAM spikes.
+  num_workers: 12
+  prefetch_factor: 6
+  persistent_workers: true
+  pin_memory: true
   dataset_class: "expert_groups.exp_math.dataset:StreamingTorchDataset"

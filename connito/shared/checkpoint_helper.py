@@ -4,6 +4,7 @@ import os
 import shutil
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 import fsspec
 import torch
@@ -22,7 +23,95 @@ from connito.shared.helper import (
     load_state_dict_from_path,
 )
 
-logger = structlog.getLogger(__name__)
+logger = structlog.get_logger(__name__)
+
+# Keys aligned with torchdata `StatefulDataLoader` / `_StatefulMultiProcessingDataLoaderIter`.
+_DL_SNAPSHOT = "_snapshot"
+_DL_MAIN_SNAPSHOT = "_main_snapshot"
+_DL_WORKER_SNAPSHOTS = "_worker_snapshots"
+_DL_NUM_WORKERS = "_num_workers"
+_DL_FETCHER_STATE = "fetcher_state"
+_DL_DATASET_STATE = "dataset_state"
+_DL_DATASET_ITER_STATE = "dataset_iter_state"
+
+
+def _saved_dataloader_streaming_fast_forward(saved_state: dict[str, Any]) -> bool:
+    """Detect torchdata's fragile iterable resume path (often breaks with HF streaming + MP)."""
+    snap = saved_state.get(_DL_SNAPSHOT)
+    if not isinstance(snap, dict):
+        return False
+    ws = snap.get(_DL_WORKER_SNAPSHOTS)
+    if not isinstance(ws, dict):
+        return False
+    for state in ws.values():
+        if not isinstance(state, dict):
+            continue
+        ds = state.get(_DL_DATASET_STATE)
+        fs = state.get(_DL_FETCHER_STATE)
+        if not isinstance(fs, dict):
+            fs = {}
+        dis = fs.get(_DL_DATASET_ITER_STATE)
+        if ds is None and dis is None:
+            return True
+    return False
+
+
+def _dataloader_resume_compatible(
+    data_loader: StatefulDataLoader,
+    saved_state: dict[str, Any],
+) -> tuple[bool, str | None]:
+    """Return False when restoring iterator state would trip torchdata asserts (e.g. ``num_workers`` changed)."""
+    if not saved_state:
+        return True, None
+    current_nw = int(getattr(data_loader, "num_workers", 0))
+    snap = saved_state.get(_DL_SNAPSHOT)
+    if snap is not None:
+        main = snap.get(_DL_MAIN_SNAPSHOT)
+        if not isinstance(main, dict):
+            return False, "checkpoint multiprocess snapshot missing _main_snapshot dict"
+        saved_nw = main.get(_DL_NUM_WORKERS)
+        if saved_nw is None:
+            return False, "checkpoint multiprocess snapshot missing _num_workers"
+        saved_nw = int(saved_nw)
+        if saved_nw != current_nw:
+            return (
+                False,
+                f"num_workers mismatch (checkpoint={saved_nw}, current={current_nw})",
+            )
+        ws = snap.get(_DL_WORKER_SNAPSHOTS) or {}
+        if len(ws) != current_nw:
+            return (
+                False,
+                f"worker snapshot count mismatch (checkpoint_workers={len(ws)}, current_num_workers={current_nw})",
+            )
+        if _saved_dataloader_streaming_fast_forward(saved_state):
+            return (
+                False,
+                "saved iterator uses torchdata fast-forward resume for non-stateful iterables "
+                "(typical HF streaming); restoring often raises ValueError — skipping",
+            )
+        return True, None
+
+    # Single-process checkpoints omit ``_snapshot``; restoring them under a multi-worker loader breaks on __iter__.
+    if current_nw != 0:
+        return False, "checkpoint is single-process format but current loader uses num_workers > 0"
+    return True, None
+
+
+def _optimizer_state_dict_for_checkpoint(
+    optimizer: torch.optim.Optimizer,
+    model: torch.nn.Module,
+) -> dict:
+    """Deep-copy optimizer state and add ``param_names`` for shard-merge loads."""
+    sd = deepcopy(optimizer.state_dict())
+    _inject_param_names_into_optimizer_state(sd, model)
+    return sd
+
+
+def _inject_param_names_into_optimizer_state(opt_sd: dict, model: torch.nn.Module) -> None:
+    id_to_name = {id(p): n for n, p in model.named_parameters()}
+    for group in opt_sd["param_groups"]:
+        group["param_names"] = [id_to_name.get(id(p), "") for p in group["params"]]
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -482,7 +571,9 @@ def save_checkpoint(
         # === save optimizer ===
         if inner_optimizer is not None:
             opt_checkpoint = {
-                "optimizer_state_dict": inner_optimizer.state_dict(),
+                "optimizer_state_dict": _optimizer_state_dict_for_checkpoint(
+                    inner_optimizer, model
+                ),
             }
 
             target = write_path / "inner_optimizer.pt"
@@ -492,7 +583,9 @@ def save_checkpoint(
 
         if outer_optimizer is not None:
             opt_checkpoint = {
-                "optimizer_state_dict": outer_optimizer.state_dict(),
+                "optimizer_state_dict": _optimizer_state_dict_for_checkpoint(
+                    outer_optimizer, model
+                ),
             }
             target = write_path / "outer_optimizer.pt"
             if not target.exists():
@@ -544,7 +637,15 @@ def save_checkpoint(
     logger.info(f"Checkpoint saved to {checkpoint_path}")
 
 
-def load_optimizer(checkpoint_path, optimizer):
+def load_optimizer(
+    checkpoint_path,
+    optimizer,
+    model: torch.nn.Module | None = None,
+) -> None:
+    def _param_groups_have_param_names(opt_sd: dict) -> bool:
+        groups = opt_sd.get("param_groups") or []
+        return bool(groups) and all("param_names" in g for g in groups)
+
     def _get_name_to_id(optimizer_state_dict):
         param_name = [pid for g in optimizer_state_dict["param_groups"] for pid in g["param_names"]]
         param_id = [pid for g in optimizer_state_dict["param_groups"] for pid in g["params"]]
@@ -572,25 +673,63 @@ def load_optimizer(checkpoint_path, optimizer):
 
         target_name_to_id = _get_name_to_id(optimizer_state_dict)
 
-        for pid, name in target_name_to_id.items():
+        for name, pid in target_name_to_id.items():
             st = name_to_param.get(name, None)
             if st is not None:
                 optimizer_state_dict["state"][pid] = deepcopy(st)  # avoid aliasing
 
         return optimizer_state_dict
 
-    full_name_to_param = {}
-    model_files = fsspec.open_files(checkpoint_path, mode="rb")
+    model_files = list(fsspec.open_files(checkpoint_path, mode="rb"))
 
     if len(model_files) == 0:
         return
 
+    loaded_opt_sds: list[dict] = []
     for f in model_files:
         with f as fh:
-            state_dict = torch.load(fh, map_location=torch.device("cpu"))
-            full_name_to_param = full_name_to_param | _get_name_to_param(state_dict["optimizer_state_dict"])
+            blob = torch.load(fh, map_location=torch.device("cpu"))
+            loaded_opt_sds.append(blob["optimizer_state_dict"])
 
-    optimizer.load_state_dict(_update_state_dict(optimizer.state_dict(), full_name_to_param))
+    if not loaded_opt_sds:
+        return
+
+    if _param_groups_have_param_names(loaded_opt_sds[0]):
+        full_name_to_param: dict = {}
+        for opt_sd in loaded_opt_sds:
+            full_name_to_param |= _get_name_to_param(opt_sd)
+        target_sd = deepcopy(optimizer.state_dict())
+        if model is None:
+            logger.warning(
+                "load_optimizer: checkpoint has param_names but model=None; "
+                "cannot map optimizer tensors — applying strict=False from last shard",
+            )
+            try:
+                optimizer.load_state_dict(loaded_opt_sds[-1], strict=False)
+            except Exception as e:
+                logger.warning(
+                    "load_optimizer: fallback optimizer load failed",
+                    error=str(e),
+                )
+            return
+        _inject_param_names_into_optimizer_state(target_sd, model)
+        optimizer.load_state_dict(_update_state_dict(target_sd, full_name_to_param))
+        return
+
+    # Validator / legacy checkpoints: standard PyTorch format without param_names.
+    if len(loaded_opt_sds) > 1:
+        logger.warning(
+            "load_optimizer: multiple inner_optimizer shards without param_names; "
+            "loading the last shard only (cannot merge by parameter name)",
+            count=len(loaded_opt_sds),
+        )
+    try:
+        optimizer.load_state_dict(loaded_opt_sds[-1], strict=False)
+    except Exception as e:
+        logger.warning(
+            "load_optimizer: failed to load standard-format optimizer state; continuing with fresh optimizer moments",
+            error=str(e),
+        )
 
 
 def compile_full_state_dict_from_path(checkpoint_path, expert_groups: list[int | str] | None = None):
@@ -670,12 +809,15 @@ def load_checkpoint(
     outer_scaler: torch.amp.GradScaler | None = None,
     data_loader: StatefulDataLoader | None = None,
     expert_groups: list[int | str] | None = None,
+    load_model_weights: bool = True,
 ) -> float:
     """Load the model and optimizer state from a checkpoint folder
 
     Args:
         checkpoint_path: the path to the checkpoint folder
-        model: the model to load
+        model: the model to load weights into (optional if only restoring optimizer et al.)
+        load_model_weights: when False, skip ``model.load_state_dict`` but still pass ``model``
+            into optimizer restore for ``param_names`` alignment (miner resume vs validator base).
         optimizer: the optimizer to load
         scheduler: the scheduler to load
         outer_optimizer: the outer optimizer to load
@@ -685,7 +827,7 @@ def load_checkpoint(
         loss: the loss from the checkpoint
     """
 
-    if model is not None:
+    if model is not None and load_model_weights:
         precision = getattr(config.model, "precision", "fp16-mixed")
         if precision == "bf16-mixed" and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
             precision = "fp16-mixed"
@@ -699,15 +841,48 @@ def load_checkpoint(
         model.to(device=device, dtype=model_dtype)
 
     if inner_optimizer is not None:
-        load_optimizer(os.path.join(checkpoint_path, "inner_optimizer*.pt"), inner_optimizer)
+        load_optimizer(
+            os.path.join(checkpoint_path, "inner_optimizer*.pt"),
+            inner_optimizer,
+            model=model,
+        )
 
     if outer_optimizer is not None:
-        load_optimizer(os.path.join(checkpoint_path, "outer_optimizer*.pt"), outer_optimizer)
+        load_optimizer(
+            os.path.join(checkpoint_path, "outer_optimizer*.pt"),
+            outer_optimizer,
+            model=model,
+        )
 
-    if data_loader is not None:
-        with fsspec.open(os.path.join(checkpoint_path, f"dataloader_rank{rank}.pt"), "rb") as f:
+    if data_loader is not None and bool(getattr(config.ckpt, "resume_dataloader_iterator", False)):
+        dl_ckpt = os.path.join(checkpoint_path, f"dataloader_rank{rank}.pt")
+        with fsspec.open(dl_ckpt, "rb") as f:
             rank_state_dict = torch.load(f, map_location=torch.device("cpu"))
-        data_loader.load_state_dict(rank_state_dict["data_loader"])
+        saved_dl = rank_state_dict["data_loader"]
+        ok, reason = _dataloader_resume_compatible(data_loader, saved_dl)
+        if not ok:
+            logger.warning(
+                "Skipping dataloader checkpoint restore (incompatible with current DataLoader); "
+                "training stream restarts from the beginning of the shard iterator",
+                reason=reason,
+                path=dl_ckpt,
+                current_num_workers=int(getattr(data_loader, "num_workers", 0)),
+            )
+        else:
+            try:
+                data_loader.load_state_dict(saved_dl)
+            except (AssertionError, ValueError) as e:
+                logger.warning(
+                    "Dataloader checkpoint restore failed; continuing without saved iterator position",
+                    error=str(e),
+                    path=dl_ckpt,
+                    current_num_workers=int(getattr(data_loader, "num_workers", 0)),
+                )
+    elif data_loader is not None:
+        logger.info(
+            "Skipping dataloader checkpoint restore (ckpt.resume_dataloader_iterator is false); "
+            "iterator starts fresh",
+        )
 
     if scheduler is not None or inner_scaler is not None or outer_scaler is not None:
         with fsspec.open(os.path.join(checkpoint_path, "global_state.pt"), "rb") as f:
@@ -717,13 +892,15 @@ def load_checkpoint(
 
     if scheduler is not None:
         scheduler.load_state_dict(global_state_dict["scheduler"])
-        inner_optimizer.param_groups[0]["lr"] = scheduler.get_last_lr()[0]
+        if inner_optimizer is not None:
+            inner_optimizer.param_groups[0]["lr"] = scheduler.get_last_lr()[0]
 
-        # Push optimizer tensors to the same device as the model
-        for st in outer_optimizer.state.values():
-            for k, v in st.items():
-                if torch.is_tensor(v):
-                    st[k] = v.to(device)
+        # Validator path: outer optimizer state lives on CPU after load — move to model device.
+        if outer_optimizer is not None:
+            for st in outer_optimizer.state.values():
+                for k, v in st.items():
+                    if torch.is_tensor(v):
+                        st[k] = v.to(device)
 
     if inner_scaler is not None:
         inner_scaler.load_state_dict(global_state_dict["inner_scaler_state_dict"])

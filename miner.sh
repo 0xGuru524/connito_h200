@@ -10,6 +10,7 @@
 #   ./miner.sh stop | restart | status | log | logs
 #
 # Env:
+#   CONNITO_ROOT_PATH      — repo root for checkpoints (miner.sh sets this to this script's directory)
 #   MINER_RUNDIR           — state + logs directory (default: <repo>/.miner)
 #   CONNITO_PYTHON         — python interpreter (default: .venv/bin/python or python3)
 #   MINER_DEBUG=1          — pass --debug to both processes
@@ -19,6 +20,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export CONNITO_ROOT_PATH="$ROOT"
 
 # --- Single-miner config (path relative to repo root or absolute) ---
 DEFAULT_MINER_CONFIG="checkpoints/miner/connito_key/success_hotkey/legend3/config.yaml"
@@ -124,6 +126,8 @@ stop_one() {
 }
 
 cmd_start() {
+	local cfg
+	cfg="$(resolve_config "${1:-}")"
 	build_py_args_array "$cfg"
 
 	export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"

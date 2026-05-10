@@ -27,8 +27,8 @@ from connito.shared.cycle import (
     PhaseNames,
     clamp_global_ver_to_allowed_range,
     get_allowed_version_range,
-    get_blocks_until_next_phase_from_api,
     get_phase_from_api,
+    next_phase_window_blocks_until,
     wait_till,
 )
 from connito.shared.checkpoint_helper import (
@@ -44,7 +44,7 @@ from connito.shared.config import MinerConfig, parse_args
 from connito.shared.dataloader import get_dataloader
 from connito.shared.evaluate import evaluate_model
 from connito.shared.expert_manager import ExpertManager
-from connito.shared.helper import get_model_hash, get_nested_attr, sum_model_gradients
+from connito.shared.helper import get_nested_attr, resolve_lr_schedule_steps
 from connito.shared.metrics import MetricLogger
 from connito.shared.model import freeze_parameters, load_model
 from connito.shared.modeling.mycelia import get_base_tokenizer
@@ -53,18 +53,6 @@ configure_logging()
 logger = structlog.get_logger(__name__)
 # Autograd anomaly mode is extremely slow; enable only when debugging NaNs.
 torch.autograd.set_detect_anomaly(os.environ.get("CONNITO_DETECT_ANOMALY", "").lower() in ("1", "true", "yes"))
-
-
-def _coerce_blocks_until_row(row: object) -> tuple[int, int, int] | None:
-    """Parse ``(start_block, end_block, blocks_until)`` from owner API JSON (list or tuple)."""
-    if row is None:
-        return None
-    try:
-        if isinstance(row, (list, tuple)) and len(row) >= 3:
-            return int(row[0]), int(row[1]), int(row[2])
-    except (TypeError, ValueError):
-        return None
-    return None
 
 
 def save_miner_training_checkpoint_bundle(
@@ -134,17 +122,19 @@ def save_miner_training_checkpoint_bundle(
 def _pre_commit_checkpoint_flush_mc1_start_block(
     *,
     cached_phase,
-    cached_blocks_map: dict | None,
     threshold_blocks: int,
+    config: MinerConfig,
 ) -> int | None:
     """Which MinerCommit1 ``phase_start_block`` we should flush for, if any."""
     if cached_phase is not None and cached_phase.phase_name == PhaseNames.miner_commit_1:
         return int(cached_phase.phase_start_block)
 
-    if cached_blocks_map and threshold_blocks >= 0:
-        row = _coerce_blocks_until_row(cached_blocks_map.get(PhaseNames.miner_commit_1))
+    if cached_phase is not None and threshold_blocks >= 0:
+        row = next_phase_window_blocks_until(
+            cached_phase.block, PhaseNames.miner_commit_1, config
+        )
         if row is not None:
-            start_abs, _end_abs, blocks_until = row
+            start_abs, blocks_until = row
             if 0 <= blocks_until <= threshold_blocks:
                 return int(start_abs)
     return None
@@ -294,10 +284,26 @@ def setup_training(
 
     # === scheduler === (for inner optimizer)
     logger.debug("init - scheduler")
+    num_warmup, num_cosine = resolve_lr_schedule_steps(config.sched)
+    if bool(getattr(config.sched, "warmup_auto", True)) and int(getattr(config.sched, "warmup_steps", 0)) != 0:
+        logger.warning(
+            "sched.warmup_steps is ignored while warmup_auto is true; "
+            "set warmup_auto: false and warmup_steps (e.g. 0 or 10) for a fixed manual warmup, "
+            "or tune warmup_ratio / warmup_steps_floor / warmup_steps_cap instead.",
+            warmup_steps=config.sched.warmup_steps,
+            resolved_warmup=num_warmup,
+        )
+    logger.info(
+        "LR cosine schedule",
+        num_warmup_steps=num_warmup,
+        num_training_steps=num_cosine,
+        warmup_auto=bool(getattr(config.sched, "warmup_auto", True)),
+        cosine_total_steps_cfg=config.sched.cosine_total_steps,
+    )
     scheduler = get_cosine_schedule_with_warmup(
         inner_optimizer,
-        num_warmup_steps=config.sched.warmup_steps,
-        num_training_steps=config.sched.total_steps,
+        num_warmup_steps=num_warmup,
+        num_training_steps=num_cosine,
     )
 
     # === scaler ===
@@ -330,6 +336,8 @@ def setup_training(
             _ = load_checkpoint(
                 config=config,
                 checkpoint_path=latest_miner_checkpoint.path,
+                model=model,
+                load_model_weights=False,
                 inner_optimizer=inner_optimizer,
                 scheduler=scheduler,
                 inner_scaler=inner_scaler,
@@ -352,6 +360,73 @@ def setup_training(
 
 from connito.shared.telemetry import TelemetryManager, SystemStatePoller
 from connito.sn_owner.cycle import PhaseManager
+
+
+def _maybe_torch_compile_graph_warmup(
+    *,
+    config: MinerConfig,
+    model: torch.nn.Module,
+    device: torch.device,
+    inner_optimizer: torch.optim.Optimizer,
+    inner_scaler: torch.amp.GradScaler,
+    amp_enabled: bool,
+    autocast_dtype: torch.dtype,
+    autocast_device: str,
+    precision: str,
+    gradient_accumulation_steps: int,
+    router_aux_coef: float,
+) -> None:
+    """Run a few synthetic steps so ``torch.compile`` traces before LR warmup consumes real optimizer steps."""
+    if not bool(get_nested_attr(config, "model.torch_compile", False)):
+        return
+    n = int(get_nested_attr(config, "model.torch_compile_warmup_iters", 3))
+    if n <= 0 or device.type != "cuda":
+        return
+
+    scaler_enabled = precision == "fp16-mixed" and device.type == "cuda"
+    bs = int(config.task.exp.data.per_device_train_batch_size)
+    seq = int(config.task.exp.data.sequence_length)
+    cfg = getattr(model, "config", None)
+    vocab = int(getattr(cfg, "vocab_size", 32000) if cfg is not None else 32000)
+    vocab = max(vocab, 1)
+
+    input_ids = torch.randint(0, vocab, (bs, seq), device=device, dtype=torch.long)
+    attention_mask = torch.ones_like(input_ids)
+    labels = input_ids.clone()
+    batch_device = {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
+
+    logger.info(
+        "torch.compile graph warmup (synthetic batch; LR scheduler not stepped)",
+        iterations=n,
+        per_device_batch_size=bs,
+        sequence_length=seq,
+    )
+    model.train()
+    t0 = time.perf_counter()
+    for _ in range(n):
+        inner_optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast(autocast_device, enabled=amp_enabled, dtype=autocast_dtype):
+            outputs = model(**batch_device)
+        ce_loss = outputs.loss
+        aux_raw = getattr(outputs, "aux_loss", None)
+        if aux_raw is not None and router_aux_coef != 0.0:
+            total_lm_loss = (ce_loss + router_aux_coef * aux_raw) / float(gradient_accumulation_steps)
+        else:
+            total_lm_loss = ce_loss / float(gradient_accumulation_steps)
+        inner_scaler.scale(total_lm_loss).backward()
+        del outputs, ce_loss, total_lm_loss
+
+    if scaler_enabled:
+        inner_scaler.unscale_(inner_optimizer)
+    inner_optimizer.zero_grad(set_to_none=True)
+    if scaler_enabled:
+        inner_scaler.update()
+
+    torch.cuda.synchronize()
+    logger.info("torch.compile graph warmup finished", elapsed_sec=round(time.perf_counter() - t0, 3))
+
+    del batch_device, input_ids, attention_mask, labels
+
 
 def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
     """
@@ -436,12 +511,27 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
     event_watcher = ModelUpdateEventWatcher(model_update_event_path(config))
     gc_throttle_every = max(1, reload_fallback_every if reload_fallback_every > 0 else 256)
     batch_loss_every = max(1, int(get_nested_attr(config, "log.batch_loss_log_interval", 25)))
-    local_eval_max_batches = get_nested_attr(config, "log.local_eval_max_batches", None)
+    local_eval_max_batches = get_nested_attr(config, "log.local_eval_max_batches", 12)
     router_aux_coef = float(get_nested_attr(config, "moe.router_aux_loss_coef", 0.0))
+    router_aux_warned = [False]
     last_pre_commit_flush_mc1_start: int | None = None
     last_pre_commit_phase_poll_mono = 0.0
     cached_commit_phase = None
-    cached_commit_blocks_map: dict | None = None
+
+    _maybe_torch_compile_graph_warmup(
+        config=config,
+        model=model,
+        device=device,
+        inner_optimizer=inner_optimizer,
+        inner_scaler=inner_scaler,
+        amp_enabled=amp_enabled,
+        autocast_dtype=autocast_dtype,
+        autocast_device=autocast_device,
+        precision=precision,
+        gradient_accumulation_steps=int(config.local_par.gradient_accumulation_steps),
+        router_aux_coef=router_aux_coef,
+    )
+
     try:
         start_inner_opt = (
             int(current_model_meta.inner_opt)  # type: ignore[arg-type]
@@ -492,6 +582,16 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
 
                 ce_loss = outputs.loss
                 aux_raw = getattr(outputs, "aux_loss", None)
+                if (
+                    router_aux_coef != 0.0
+                    and aux_raw is None
+                    and not router_aux_warned[0]
+                ):
+                    logger.warning(
+                        "moe.router_aux_loss_coef > 0 but model outputs.aux_loss is missing; "
+                        "router load-balancing auxiliary loss is not applied."
+                    )
+                    router_aux_warned[0] = True
                 if aux_raw is not None and router_aux_coef != 0.0:
                     total_lm_loss = (ce_loss + router_aux_coef * aux_raw) / config.local_par.gradient_accumulation_steps
                     aux_scaled = (router_aux_coef * aux_raw) / config.local_par.gradient_accumulation_steps
@@ -558,7 +658,6 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     gradient_accumulation_steps=config.local_par.gradient_accumulation_steps,
                     current_model_meta=current_model_meta,
                 )
-                old_model_hash = get_model_hash(model.state_dict(), hex=True)
 
                 non_finite_grad_params = []
                 for n, p in model.named_parameters():
@@ -613,8 +712,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
 
                 logger.info(
                     "GradScaler for optimizer step",
-                    grad_norm=grad_norm,
-                    grad_sum=sum_model_gradients(model),
+                    grad_norm=grad_norm_value,
                     scale_before=scale_before,
                     scale_after=scale_after,
                     skipped=step_skipped,
@@ -659,8 +757,11 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     gc.collect()
                     torch.cuda.empty_cache()
 
-                new_model_hash = get_model_hash(model.state_dict(), hex=True)
-                logger.info("Updated model", old_model_hash=old_model_hash, new_model_hash=new_model_hash)
+                logger.debug(
+                    "inner optimizer step complete",
+                    inner_opt_step=inner_opt_step,
+                    grad_norm=grad_norm_value,
+                )
 
             # === Log metric ===
             if (
@@ -670,7 +771,6 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 logger.info("(2) Logging step", loss_batch=loss_batch, aux_loss_batch=aux_loss_batch)
                 metrics = get_status(
                     config=config,
-                    model=model,
                     step=step,
                     inner_opt_step=inner_opt_step,
                     training_time=training_time,
@@ -686,7 +786,7 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 logger.info("(3) Local evaluation")
 
                 try:
-                    _eval_cap = 50 if local_eval_max_batches is None else int(local_eval_max_batches)
+                    _eval_cap = 12 if local_eval_max_batches is None else int(local_eval_max_batches)
                     val_metric = evaluate_model(
                         inner_opt_step,
                         model,
@@ -741,7 +841,6 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 metrics = (
                     get_status(
                         config=config,
-                        model=model,
                         step=step,
                         inner_opt_step=inner_opt_step,
                         training_time=training_time,
@@ -764,20 +863,19 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 get_nested_attr(config, "ckpt.pre_commit_checkpoint_enabled", True)
             ):
                 poll_iv = float(
-                    get_nested_attr(config, "ckpt.pre_commit_checkpoint_poll_interval_sec", 12.0)
+                    get_nested_attr(config, "ckpt.pre_commit_checkpoint_poll_interval_sec", 45.0)
                 )
                 now_mono = time.monotonic()
                 if now_mono - last_pre_commit_phase_poll_mono >= poll_iv:
                     last_pre_commit_phase_poll_mono = now_mono
                     cached_commit_phase = get_phase_from_api(config)
-                    cached_commit_blocks_map = get_blocks_until_next_phase_from_api(config)
                 threshold_b = int(
                     get_nested_attr(config, "ckpt.pre_commit_checkpoint_blocks_before", 10)
                 )
                 pre_commit_flush_for = _pre_commit_checkpoint_flush_mc1_start_block(
                     cached_phase=cached_commit_phase,
-                    cached_blocks_map=cached_commit_blocks_map,
                     threshold_blocks=threshold_b,
+                    config=config,
                 )
 
             periodic_ckpt_hit = (

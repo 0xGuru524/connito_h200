@@ -50,6 +50,52 @@ else:
 logger = structlog.get_logger(__name__)
 
 
+def quiet_vendor_compile_warnings(*, torch_compile: bool = False) -> None:
+    """Turn down repetitive HF / torch.compile chatter unless root logging is DEBUG."""
+    if logging.root.level <= logging.DEBUG:
+        return
+
+    logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
+
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*Torchinductor does not support code generation for complex operators.*",
+        category=UserWarning,
+    )
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*CUDAGraph supports dynamic shapes.*",
+        category=UserWarning,
+    )
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*loss_type=None.*was set in the config.*",
+        category=UserWarning,
+    )
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*CUDA Graph is empty.*",
+        category=UserWarning,
+    )
+
+    if torch_compile:
+        logging.getLogger("torch._dynamo").setLevel(logging.ERROR)
+        logging.getLogger("torch._inductor").setLevel(logging.ERROR)
+        try:
+            import torch._dynamo.config as dynamo_config
+
+            dynamo_config.recompile_limit = max(int(getattr(dynamo_config, "recompile_limit", 8)), 32)
+        except Exception:
+            pass
+        try:
+            import torch._inductor.config as inductor_config
+
+            inductor_config.triton.cudagraph_skip_dynamic_graphs = True
+            inductor_config.triton.cudagraph_dynamic_shape_warn_limit = None
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------
 # Loading helpers
 # ---------------------------------------------------------------------
@@ -137,7 +183,10 @@ def get_base_model(
 
     topk = config.moe.partial_topk if partial else config.moe.full_topk
     model_path = config.model.model_path.lower()
-    
+
+    use_compile = bool(get_nested_attr(config, "model.torch_compile", False))
+    quiet_vendor_compile_warnings(torch_compile=use_compile)
+
     moe_config = get_moe_model_config(config, topk, group_ids, expert_manager, full = not partial)
         
     is_validator = config.role == "validator"

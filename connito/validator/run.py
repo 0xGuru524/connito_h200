@@ -1705,12 +1705,12 @@ def run(rank: int, world_size: int, config: ValidatorConfig, pkg_version: str = 
             # === validation and log metric ===
             metrics = get_status(
                 config=config,
-                model=global_model,
                 step=global_opt_step,
                 training_time=training_time,
                 total_training_time=total_training_time,
                 inner_opt_step=None,
                 global_opt_step=global_opt_step,
+                inner_optimizer=outer_optimizer,
                 loss_batch=loss_batch,
                 aux_loss_batch=aux_loss_batch,
             )

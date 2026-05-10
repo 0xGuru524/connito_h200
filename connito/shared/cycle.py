@@ -84,32 +84,37 @@ def _get_with_retry(
     retries: int = 3,
     backoff: int = 2,
 ) -> requests.Response | None:
+    """GET with retries. Treats 429 as rate-limit: honors Retry-After and uses longer sleeps."""
     attempt = 0
     non_retryable = {400, 401, 403, 404, 405, 409, 422}
 
     while attempt <= retries:
+        resp_err: requests.Response | None = None
         try:
             resp = requests.get(url, timeout=timeout)
-            if resp.status_code >= 400:
-                body_snippet = resp.text[:500] if resp.text else ""
-                if resp.status_code in non_retryable or attempt == retries:
-                    logger.error(
-                        "HTTP error calling %s (status=%s). Body (first 500 chars): %r",
-                        url,
-                        resp.status_code,
-                        body_snippet,
-                    )
-                    return None
-                logger.warning(
-                    "HTTP error, will retry",
-                    url=url,
-                    status_code=resp.status_code,
-                    attempt=attempt + 1,
-                )
-            else:
+            if resp.status_code < 400:
                 if attempt > 0:
                     logger.info("Request succeeded after retry", url=url, attempt=attempt + 1)
                 return resp
+
+            body_snippet = resp.text[:500] if resp.text else ""
+            if resp.status_code in non_retryable or attempt >= retries:
+                logger.error(
+                    "HTTP error calling %s (status=%s). Body (first 500 chars): %r",
+                    url,
+                    resp.status_code,
+                    body_snippet,
+                )
+                return None
+
+            resp_err = resp
+            logger.warning(
+                "HTTP error, will retry",
+                url=url,
+                status_code=resp.status_code,
+                attempt=attempt + 1,
+                retry_after=resp.headers.get("Retry-After"),
+            )
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as net_err:
             logger.warning(
                 "Network error calling %s, will retry",
@@ -127,7 +132,17 @@ def _get_with_retry(
 
         attempt += 1
         if attempt <= retries:
-            sleep_s = backoff**attempt
+            sleep_s = float(backoff**attempt)
+            if resp_err is not None and resp_err.status_code == 429:
+                ra = resp_err.headers.get("Retry-After")
+                if ra:
+                    try:
+                        sleep_s = max(sleep_s, float(ra))
+                    except ValueError:
+                        sleep_s = max(sleep_s, 30.0)
+                else:
+                    sleep_s = max(sleep_s, 20.0 + 15.0 * float(attempt))
+            sleep_s = min(sleep_s, 180.0)
             logger.info("Retrying after backoff", url=url, sleep_seconds=sleep_s, attempt=attempt + 1)
             time.sleep(sleep_s)
 
@@ -149,6 +164,60 @@ class PhaseResponse(BaseModel):
     phase_end_block: int  # the end block of the phase
     blocks_into_phase: int  # how far in block are we in the current phase
     blocks_remaining_in_phase: int  # how manuy block left in the phase
+
+
+def phase_durations_ordered(config: WorkerConfig) -> list[tuple[str, int]]:
+    """Ordered (phase_name, length) pairs — must match ``PhaseManager.init_phases``."""
+    names = PhaseNames()
+    return [
+        (names.distribute, int(config.cycle.distribute_period)),
+        (names.train, int(config.cycle.train_period)),
+        (names.miner_commit_1, int(config.cycle.commit_period)),
+        (names.miner_commit_2, int(config.cycle.commit_period)),
+        (names.submission, int(config.cycle.submission_period)),
+        (names.validate, int(config.cycle.validate_period)),
+        (names.merge, int(config.cycle.merge_period)),
+        (names.validator_commit_1, int(config.cycle.commit_period)),
+        (names.validator_commit_2, int(config.cycle.commit_period)),
+    ]
+
+
+def next_phase_window_blocks_until(
+    block: int,
+    target_phase_name: str,
+    config: WorkerConfig,
+) -> tuple[int, int] | None:
+    """Next start of ``target_phase_name`` and blocks until it (owner API–compatible).
+
+    Mirrors ``PhaseManager.blocks_until_next_phase`` so ``wait_till`` / miners
+    can poll ``/get_phase`` only and avoid a second request to
+    ``/blocks_until_next_phase`` per iteration (reduces 429s).
+
+    Returns ``(phase_start_block_absolute, blocks_until_that_start)``, or None if
+    the phase name is unknown or the schedule length is zero.
+    """
+    phases = phase_durations_ordered(config)
+    cycle_len = sum(length for _, length in phases)
+    if cycle_len <= 0:
+        return None
+
+    cycle_block_index = block % cycle_len
+    cycle_start_block = block - cycle_block_index
+
+    start = 0
+    for name, length in phases:
+        phase_start = start
+        if phase_start >= cycle_block_index:
+            start_block = cycle_start_block + phase_start
+        else:
+            start_block = cycle_start_block + cycle_len + phase_start
+
+        if name == target_phase_name:
+            return start_block, start_block - block
+
+        start += length
+
+    return None
 
 
 @dataclass
@@ -353,16 +422,14 @@ def should_act(config: MinerConfig | ValidatorConfig, phase_name: str, retry_blo
     phase_response: PhaseResponse | None = get_phase_from_api(config)
 
     if phase_response is None:
-        ready = False
-    else:
-        ready = phase_response.phase_name == phase_name
+        return False, retry_blocks, phase_response
 
-    blocks_till_next_phase = get_blocks_until_next_phase_from_api(config)
-
-    if blocks_till_next_phase is None:
+    ready = phase_response.phase_name == phase_name
+    nxt = next_phase_window_blocks_until(phase_response.block, phase_name, config)
+    if nxt is None:
         blocks_till = retry_blocks
     else:
-        blocks_till = blocks_till_next_phase[phase_name][2]
+        _, blocks_till = nxt
 
     return ready, blocks_till, phase_response
 
