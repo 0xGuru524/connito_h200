@@ -1,5 +1,11 @@
+import json
+import os
+import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from pathlib import Path
 from queue import Queue
 from threading import Lock, Thread
 
@@ -7,6 +13,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
 
 import bittensor
 
@@ -24,7 +31,13 @@ from connito.shared.checkpoints import (
 from connito.shared.expert_manager import ExpertManager
 from connito.shared.config import MinerConfig, parse_args
 from connito.shared.chain import setup_chain_worker
-from connito.shared.cycle import PhaseResponse, check_phase_expired, wait_till
+from connito.shared.cycle import (
+    PhaseNames,
+    PhaseResponse,
+    check_phase_expired,
+    get_phase_from_api,
+    wait_till,
+)
 from connito.shared.hf_distribute import (
     get_hf_upload_readiness,
     resolve_hf_repo_ids,
@@ -32,7 +45,7 @@ from connito.shared.hf_distribute import (
 )
 from connito.shared.model import fetch_model_from_chain_validator
 from connito.shared.telemetry import inc_error
-from connito.sn_owner.cycle import PhaseNames
+from connito.miner.checkpoint_events import emit_validator_checkpoint_update_event
 
 # Short SHA prefix written to the chain. Matches the validator convention so
 # HF short-SHA resolution behaves the same on both sides.
@@ -91,31 +104,88 @@ class FileNotReadyError(RuntimeError):
     pass
 
 
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=".model_io_hb_",
+        suffix=".tmp",
+        text=True,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_model_io_heartbeat(path: Path, config, shared_state: SharedState) -> None:
+    """Observability: current validator-synced global_version/hash + owner API phase."""
+    phase = get_phase_from_api(config)
+    with shared_state.lock:
+        gv = shared_state.current_model_version
+        gh = shared_state.current_model_hash
+    payload = {
+        "ts": time.time(),
+        "global_version": gv,
+        "model_hash": gh,
+        "phase_name": phase.phase_name if phase else None,
+        "phase": phase.model_dump(mode="json") if phase else None,
+    }
+    _atomic_write_json(path, payload)
+
+
+def _model_io_heartbeat_loop(
+    config,
+    shared_state: SharedState,
+    stop_event: threading.Event,
+) -> None:
+    interval = float(config.local_par.model_io_heartbeat_interval_sec)
+    assert config.ckpt.checkpoint_path is not None
+    path = Path(config.ckpt.checkpoint_path) / config.ckpt.model_io_heartbeat_filename
+    while True:
+        try:
+            _write_model_io_heartbeat(path, config, shared_state)
+        except Exception:
+            logger.exception("model_io_heartbeat: write failed")
+        if stop_event.wait(timeout=interval):
+            break
+
+
 # --- Scheduler service ---
-def scheduler_service(
+def _miner_scheduler_download_loop(
     config,
     download_queue: Queue,
-    commit_queue: Queue,
     poll_fallback_block: int = 3,
-):
-    """
-    Periodically checks whether to start download/commit phases and enqueues jobs.
-    """
+) -> None:
+    """Wait for Distribute phases and enqueue download jobs (runs independently of commit)."""
     while True:
-        # --------- DOWNLOAD SCHEDULING ---------
-        phase_response = wait_till(config, phase_name=PhaseNames.distribute, poll_fallback_block=poll_fallback_block)
+        phase_response = wait_till(
+            config,
+            phase_name=PhaseNames.distribute,
+            poll_fallback_block=poll_fallback_block,
+        )
         download_queue.put(Job(job_type=JobType.DOWNLOAD, phase_response=phase_response))
 
-        # --------- COMISSION SCHEDULING ---------
+
+def _miner_scheduler_commit_loop(
+    config,
+    commit_queue: Queue,
+    poll_fallback_block: int = 3,
+) -> None:
+    """Wait for MinerCommit1 phases and enqueue commit jobs — does not block on Distribute."""
+    while True:
         phase_response = wait_till(
-            config, phase_name=PhaseNames.miner_commit_1, poll_fallback_block=poll_fallback_block
+            config,
+            phase_name=PhaseNames.miner_commit_1,
+            poll_fallback_block=poll_fallback_block,
         )
-        commit_queue.put(
-            Job(
-                job_type=JobType.COMMIT,
-                phase_response=phase_response,
-            )
-        )
+        commit_queue.put(Job(job_type=JobType.COMMIT, phase_response=phase_response))
 
 
 # --- Workers ---
@@ -179,6 +249,9 @@ def download_worker(
             with shared_state.lock:
                 shared_state.current_model_version = current_model_meta.global_ver
                 shared_state.current_model_hash = current_model_meta.model_hash
+
+            if current_model_meta is not None:
+                emit_validator_checkpoint_update_event(config, current_model_meta)
 
         except FileNotReadyError as e:
             logger.info(f"<{PhaseNames.distribute}>: {e}")
@@ -417,14 +490,29 @@ def run_system(config, wallet, expert_manager, current_model_version: int = 0, c
     download_thread.start()
     commit_thread.start()
 
+    hb_stop = threading.Event()
+    heartbeat_thread = Thread(
+        target=_model_io_heartbeat_loop,
+        args=(config, shared_state, hb_stop),
+        name="model-io-heartbeat",
+        daemon=True,
+    )
+    heartbeat_thread.start()
+
     try:
-        # Scheduler runs in the foreground; blocks until interrupted or it errors.
-        scheduler_service(
-            config=config,
-            download_queue=download_queue,
-            commit_queue=commit_queue,
+        poll_fb = 3
+        commit_scheduler_thread = Thread(
+            target=_miner_scheduler_commit_loop,
+            args=(config, commit_queue, poll_fb),
+            name="miner-scheduler-commit",
+            daemon=True,
         )
+        commit_scheduler_thread.start()
+        _miner_scheduler_download_loop(config, download_queue, poll_fb)
     finally:
+        hb_stop.set()
+        heartbeat_thread.join(timeout=5.0)
+
         # Send poison pills so each worker loop exits cleanly.
         download_queue.put(None)
         commit_queue.put(None)

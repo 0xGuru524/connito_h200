@@ -1,0 +1,97 @@
+# Mirror of checkpoints/miner/connito_key/success_hotkey/legend3/config.yaml — edit one place or sync both.
+
+run:
+  run_name: legend3
+chain:
+  netuid: 102
+  uid: 11
+  hotkey_ss58: 5HDfvkztitWpBJXeShCZyaFdM5SjyrXgkQwWxZ7ZUuGpA595
+  coldkey_ss58: 5FCDRP4GT4gjaT1PpzYNBzjQKrqWCnk5XfeMbF9X7ufRRpgH
+  ip: 0.0.0.0
+  port: 8000
+  coldkey_name: connito_key
+  hotkey_name: success_hotkey
+  network: archive
+  lite_network: finney
+model:
+  model_path: deepseek-ai/DeepSeek-V2-Lite
+  base_arch_model: deepseek-ai/DeepSeek-V2-Lite
+  foundation: true
+  torch_compile: true
+  torch_compile_mode: reduce-overhead
+  attn_implementation: sdpa
+  precision: bf16-mixed
+  device: cuda
+  gradient_checkpointing: false
+moe:
+  interleave: true
+  num_experts: 8
+  num_experts_per_tok: 2
+  partial_topk: 1
+  full_topk: 2
+  aux_load_balance: true
+  router_aux_loss_coef: 0.2
+  partial_moe: true
+  num_worker_groups: 2
+ckpt:
+  resume_from_ckpt: true
+  strict_sharding: false
+  base_checkpoint_path: checkpoints/miner
+  checkpoint_path: checkpoints/miner/connito_key/success_hotkey/legend3
+  checkpoint_interval: 80
+  full_validation_interval: 80
+  checkpoint_topk: 4
+  validator_checkpoint_path: checkpoints/miner/validator_checkpoint
+  download_concurrency: 1
+hf:
+  checkpoint_repo: dev0524/co524
+  default_repo_name: co
+  token_env_var: HF_TOKEN
+sched:
+  warmup_steps: 300
+  total_steps: 88000
+log:
+  log_wandb: false
+  wandb_project_name: connito-miner
+  wandb_resume: false
+  wandb_full_id: ''
+  wandb_partial_id: []
+  base_metric_path: metrics
+  metric_path: metrics/legend3.csv
+  metric_interval: 120
+  batch_loss_log_interval: 50
+  local_eval_max_batches: 24
+  training_progress_interval: 1
+  compute_grad_norm_metrics: false
+opt:
+  lr: 1.35e-05
+  outer_lr: 0.7
+  outer_momentum: 0.9
+cycle:
+  cycle_length: 448
+  distribute_period: 20
+  train_period: 300
+  commit_period: 10
+  submission_period: 80
+  validate_period: 10
+  merge_period: 50
+  owner_url: https://cycle-api.connito.ai:443
+  version_range_cycles: 3
+  api_timeout_sec: 10
+  api_retries: 5
+  api_backoff_sec: 2
+task:
+  expert_group_name: exp_math
+  load_all_expert_groups: false
+dataloader:
+  world_size: 10
+role: miner
+local_par:
+  gradient_accumulation_steps: 4
+  global_opt_interval: 100
+  world_size: 1
+  port: 29500
+  ip_address: 127.0.0.1
+  reload_check_interval: 2
+  model_io_heartbeat_interval_sec: 10.0
+  reload_only_in_train_phase: false

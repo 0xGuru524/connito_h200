@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 from functools import partial
 from typing import Any
 
+import torch
 from datasets import load_dataset, interleave_datasets, Features, Value
 from datasets.distributed import split_dataset_by_node
 from torch.utils.data import IterableDataset as TorchIterableDataset
@@ -329,11 +330,21 @@ def get_dataloader(
     if num_workers < 0:
         num_workers = 0
 
+    pin_memory = bool(getattr(config.task.exp.data, "pin_memory", True)) and torch.cuda.is_available()
+
+    loader_kwargs: dict[str, Any] = {
+        "collate_fn": data_collator,
+        "batch_size": config.task.exp.data.per_device_train_batch_size,
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+    }
+    prefetch_factor = getattr(config.task.exp.data, "prefetch_factor", None)
+    if num_workers > 0 and prefetch_factor is not None:
+        loader_kwargs["prefetch_factor"] = int(prefetch_factor)
+
     loader = StatefulDataLoader(
-        tokenised_dataset,  # split
-        collate_fn=data_collator,
-        batch_size=config.task.exp.data.per_device_train_batch_size,
-        num_workers=num_workers,
+        tokenised_dataset,
+        **loader_kwargs,
     )
     return loader
 

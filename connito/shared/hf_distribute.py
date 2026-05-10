@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from pathlib import Path
 
@@ -165,15 +166,25 @@ def download_checkpoint_from_hf(
     resolved_token = _resolve_token(token, token_env_var)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
+    def _download_one(fname: str) -> None:
+        hf_hub_download(
+            repo_id=repo_id,
+            revision=revision,
+            filename=fname,
+            local_dir=str(dest_dir),
+            token=resolved_token,
+        )
+
     try:
-        for fname in filenames:
-            hf_hub_download(
-                repo_id=repo_id,
-                revision=revision,
-                filename=fname,
-                local_dir=str(dest_dir),
-                token=resolved_token,
-            )
+        if len(filenames) <= 1:
+            for fname in filenames:
+                _download_one(fname)
+        else:
+            workers = min(8, len(filenames))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_download_one, fname) for fname in filenames]
+                for fut in as_completed(futures):
+                    fut.result()
     except RepositoryNotFoundError as e:
         raise RuntimeError(
             f"HF repo not found or unauthorized: {repo_id}@{revision}"

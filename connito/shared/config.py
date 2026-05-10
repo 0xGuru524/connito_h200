@@ -28,6 +28,8 @@ logger = structlog.get_logger(__name__)
 # ---------------------------
 def is_running_in_docker() -> bool:
     """Return True if we are inside a Docker container."""
+    if os.environ.get("CONNITO_IGNORE_DOCKER", "").lower() in ("1", "true", "yes"):
+        return False
     return Path("/.dockerenv").exists()
 
 
@@ -193,9 +195,18 @@ class ModelCfg(BaseConfig):
     base_arch_model: str = "deepseek-ai/DeepSeek-V2-Lite"
     foundation: bool = True
     torch_compile: bool = False
+    # Passed to torch.compile when torch_compile is True (e.g. "reduce-overhead", "max-autotune").
+    torch_compile_mode: str | None = None
     attn_implementation: str = "sdpa"
     precision: str = "fp16-mixed"
     device: str = "cuda"
+    # When True, enables HF/transformers gradient checkpointing (saves VRAM, costs compute).
+    # Historically the loader always enabled this; miners on large GPUs should set False.
+    gradient_checkpointing: bool = True
+    # Applied at train startup when device is CUDA (Hopper/Ampere TF32 matmul).
+    cuda_allow_tf32: bool = True
+    # May improve steady-state conv kernels when input shapes are stable; measure on your workload.
+    cuda_cudnn_benchmark: bool = False
 
 
 class DatasetSourceCfg(BaseConfig):
@@ -225,6 +236,10 @@ class DataCfg(BaseConfig):
     rank: int = 1
     dataset_class: str | None = None
     vali_fraction: float = 0.1
+    num_workers: int = 1
+    pin_memory: bool = True
+    # StatefulDataLoader prefetch; ignored when num_workers == 0.
+    prefetch_factor: int | None = 2
 
     @model_validator(mode="after")
     def _validate_dataset_sources(self):
@@ -256,6 +271,10 @@ class OptimizerCfg(BaseConfig):
     lr: float = 1e-5
     outer_lr: float = 0.7
     outer_momentum: float = 0.9
+    inner_clip_grad_norm: PositiveFloat = 1.0
+    inner_weight_decay: PositiveFloat = 0.1
+    inner_adamw_beta1: PositiveFloat = 0.9
+    inner_adamw_beta2: PositiveFloat = 0.95
 
 
 class ParallelismCfg(BaseConfig):
@@ -264,6 +283,12 @@ class ParallelismCfg(BaseConfig):
     world_size: PositiveInt = 1
     port: PositiveInt = 29500
     ip_address: str = "127.0.0.1"
+    # Prefer reload signaling via model_io event file (see checkpoint_events.py).
+    reload_on_model_io_event: bool = True
+    # Fallback: poll checkpoints every N inner steps; 0 disables polling (event-only).
+    reload_check_interval: int = Field(default=1, ge=0)
+    model_io_heartbeat_interval_sec: PositiveFloat = 10.0
+    reload_only_in_train_phase: bool = False
 
     @staticmethod
     def cuda_device_count_safe() -> int:
@@ -288,6 +313,14 @@ class CheckpointCfg(BaseConfig):
     full_validation_interval: PositiveInt | None = None
     checkpoint_topk: PositiveInt = 2
     validator_checkpoint_path: Path = Path("validator_checkpoint")
+    # Written by model_io after a successful validator download; train watches this file.
+    model_update_event_filename: str = "model_update_event.json"
+    # Periodic liveness / observability file written by model_io (global_version + chain phase).
+    model_io_heartbeat_filename: str = "model_io_heartbeat.json"
+    # Flush a checkpoint when MinerCommit1 is imminent so progress is not lost vs sparse checkpoint_interval.
+    pre_commit_checkpoint_enabled: bool = True
+    pre_commit_checkpoint_blocks_before: int = Field(default=5, ge=0)
+    pre_commit_checkpoint_poll_interval_sec: PositiveFloat = 12.0
     # Legacy compatibility knob. Miner checkpoint downloads pull from HF only,
     # but older configs may still include this field.
     download_concurrency: PositiveInt = 1
@@ -352,6 +385,10 @@ class LoggingCfg(BaseConfig):
     base_metric_path: Path = Path("metrics")
     metric_path: Path | None = None
     metric_interval: PositiveInt | None = None
+    # Log micro-batch loss every N dataloader steps (1 = every micro-batch).
+    batch_loss_log_interval: PositiveInt = 25
+    # Cap miner-side periodic evaluate_model batches (same train stream); lowers latency vs default 50.
+    local_eval_max_batches: PositiveInt | None = None
 
 
 class ValidatorCheckpointCfg(CheckpointCfg):

@@ -204,7 +204,11 @@ def get_base_model(
         model = _CausalLMClass(moe_config)
 
     if model is not None and get_nested_attr(config, "model.torch_compile", False):
-        model = torch.compile(model)
+        compile_mode = getattr(config.model, "torch_compile_mode", None)
+        if compile_mode:
+            model = torch.compile(model, mode=str(compile_mode))
+        else:
+            model = torch.compile(model)
 
     return model
 

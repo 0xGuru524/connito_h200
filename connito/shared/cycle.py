@@ -752,6 +752,33 @@ def get_allowed_version_range(config: WorkerConfig) -> tuple[int | None, int | N
     return min_version, max_version
 
 
+def clamp_global_ver_to_allowed_range(
+    global_ver: int,
+    min_allowed_version: int | None,
+    max_allowed_version: int | None,
+) -> tuple[int, bool]:
+    """Clamp ``global_ver`` into ``[min_allowed_version, max_allowed_version]`` when bounds exist.
+
+    Validators filter chain checkpoints by this window (see ``ChainCheckpoints.filter_checkpoints``).
+    Miners relabel saved checkpoint folders so uploads stay inside the window instead of being
+    excluded for a stale or ahead-of-window ``global_ver``.
+
+    Returns:
+        (clamped_ver, did_clamp)
+    """
+    if min_allowed_version is None and max_allowed_version is None:
+        return global_ver, False
+    out = global_ver
+    did = False
+    if max_allowed_version is not None and out > max_allowed_version:
+        out = max_allowed_version
+        did = True
+    if min_allowed_version is not None and out < min_allowed_version:
+        out = min_allowed_version
+        did = True
+    return out, did
+
+
 def get_init_peer_id(config: WorkerConfig) -> str | None:
     """
     Determine current phase based on block schedule.

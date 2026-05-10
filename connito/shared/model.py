@@ -200,7 +200,7 @@ def freeze_parameters(
 def get_model_from_checkpoint(
     rank: int, config: MinerConfig | ValidatorConfig, expert_manager: ExpertManager, partial: bool = False,
     checkpoint_device: torch.device | None = None,
-) -> tuple[nn.Module, ModelCheckpoint]:
+) -> tuple[nn.Module, ModelCheckpoint | None]:
     resume = get_nested_attr(config, "ckpt.resume_from_ckpt", False)
     group_ids = [config.task.exp.group_id] if partial else None
     logger.info(
@@ -217,6 +217,7 @@ def get_model_from_checkpoint(
     )
 
     # load from checkpoint
+    latest_checkpoint: ModelCheckpoint | None = None
     if resume:
         latest_checkpoint = select_best_checkpoint(
             primary_dir=config.ckpt.validator_checkpoint_path,
@@ -224,7 +225,7 @@ def get_model_from_checkpoint(
             resume=config.ckpt.resume_from_ckpt,
         )
 
-        if resume and latest_checkpoint is not None and latest_checkpoint.path:
+        if latest_checkpoint is not None and latest_checkpoint.path:
             load_checkpoint(
                 config=config,
                 checkpoint_path=latest_checkpoint.path,
@@ -244,7 +245,8 @@ def get_model_from_checkpoint(
     model_dtype = torch.bfloat16 if precision == "bf16-mixed" else torch.float16
 
     model = model.to(device=_device, dtype=model_dtype)
-    model.gradient_checkpointing_enable()
+    if get_nested_attr(config, "model.gradient_checkpointing", True):
+        model.gradient_checkpointing_enable()
     return model, latest_checkpoint
 
 def load_model(

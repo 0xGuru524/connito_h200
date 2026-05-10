@@ -1,3 +1,5 @@
+# uid 11 → rank = 11 % world_size = 1
+
 group_id: 0
 data:
   dataset_sources:
@@ -9,9 +11,11 @@ data:
       name: "4plus"
       weight: 0.5
       text_column: "text"
-  per_device_train_batch_size: 1
-  batch_size: 4
+  per_device_train_batch_size: 8
+  # Matches effective tokens/step for metrics (8 × 4 grad_accum × 1 GPU = 32)
+  batch_size: 32
   sequence_length: 4096
-  world_size: 10 # TODO: approximately how many miners are out there
-  rank: 1 # TODO: based on your uid
+  world_size: 10
+  rank: 1
+  num_workers: 4
   dataset_class: "expert_groups.exp_math.dataset:StreamingTorchDataset"

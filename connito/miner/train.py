@@ -19,10 +19,18 @@ from transformers import (
     get_cosine_schedule_with_warmup,
 )
 
+from connito.miner.checkpoint_events import ModelUpdateEventWatcher, model_update_event_path
 from connito.miner.train_helper import free_cuda_models, get_status
 from connito.shared.app_logging import configure_logging, structlog
 from connito.shared.chain import setup_chain_worker
-from connito.shared.cycle import wait_till, PhaseNames
+from connito.shared.cycle import (
+    PhaseNames,
+    clamp_global_ver_to_allowed_range,
+    get_allowed_version_range,
+    get_blocks_until_next_phase_from_api,
+    get_phase_from_api,
+    wait_till,
+)
 from connito.shared.checkpoint_helper import (
     load_checkpoint,
     save_checkpoint,
@@ -43,7 +51,103 @@ from connito.shared.modeling.mycelia import get_base_tokenizer
 
 configure_logging()
 logger = structlog.get_logger(__name__)
-torch.autograd.set_detect_anomaly(True)
+# Autograd anomaly mode is extremely slow; enable only when debugging NaNs.
+torch.autograd.set_detect_anomaly(os.environ.get("CONNITO_DETECT_ANOMALY", "").lower() in ("1", "true", "yes"))
+
+
+def _coerce_blocks_until_row(row: object) -> tuple[int, int, int] | None:
+    """Parse ``(start_block, end_block, blocks_until)`` from owner API JSON (list or tuple)."""
+    if row is None:
+        return None
+    try:
+        if isinstance(row, (list, tuple)) and len(row) >= 3:
+            return int(row[0]), int(row[1]), int(row[2])
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def save_miner_training_checkpoint_bundle(
+    config: MinerConfig,
+    *,
+    rank: int,
+    model: torch.nn.Module,
+    inner_optimizer: torch.optim.Optimizer,
+    scheduler,
+    inner_scaler: torch.amp.GradScaler | None,
+    train_dataloader: StatefulDataLoader,
+    expert_manager: ExpertManager,
+    current_model_meta: ModelCheckpoint | None,
+    inner_opt_step: int,
+    loss_batch_val: float,
+    reason: str,
+) -> ModelCheckpoint | None:
+    """Save miner shards + optimizer state; clamp ``global_ver`` dirname like periodic checkpoints."""
+    assert config.ckpt.checkpoint_path is not None
+    current_ver = current_model_meta.global_ver if current_model_meta else 0
+    min_v, max_v = get_allowed_version_range(config)
+    save_ver, ver_clamped = clamp_global_ver_to_allowed_range(current_ver, min_v, max_v)
+    if ver_clamped:
+        logger.warning(
+            "checkpoint save: global_ver clamped into allowed validator window "
+            "(checkpoint dirname / chain commit use save_ver)",
+            raw_global_ver=current_ver,
+            save_global_ver=save_ver,
+            min_allowed_version=min_v,
+            max_allowed_version=max_v,
+            reason=reason,
+        )
+
+    ckpt_path = os.path.join(
+        config.ckpt.checkpoint_path,
+        f"globalver_{save_ver}_inneropt_{inner_opt_step}",
+    )
+    logger.info("Saving checkpoint", reason=reason, path=ckpt_path, inner_opt_step=inner_opt_step)
+
+    save_checkpoint(
+        checkpoint_path=ckpt_path,
+        model=model,
+        inner_optimizer=inner_optimizer,
+        scheduler=scheduler,
+        loss=loss_batch_val,
+        inner_scaler=inner_scaler,
+        data_loader=train_dataloader,
+        save_global_state=rank == 0,
+        rank=rank,
+        save_model_by_expert_group=True,
+        expert_manager=expert_manager,
+        strict_sharding=get_nested_attr(config, "ckpt.strict_sharding", False),
+        active_expert_group_id=config.task.exp.group_id,
+    )
+
+    if current_model_meta is not None:
+        current_model_meta.global_ver = save_ver
+
+    if config.ckpt.checkpoint_topk is not None:
+        ckpt_deleted = delete_old_checkpoints(config.ckpt.checkpoint_path, config.ckpt.checkpoint_topk)
+        if ckpt_deleted:
+            logger.info(f"Deleted old checkpoints: {ckpt_deleted}")
+
+    return current_model_meta
+
+
+def _pre_commit_checkpoint_flush_mc1_start_block(
+    *,
+    cached_phase,
+    cached_blocks_map: dict | None,
+    threshold_blocks: int,
+) -> int | None:
+    """Which MinerCommit1 ``phase_start_block`` we should flush for, if any."""
+    if cached_phase is not None and cached_phase.phase_name == PhaseNames.miner_commit_1:
+        return int(cached_phase.phase_start_block)
+
+    if cached_blocks_map and threshold_blocks >= 0:
+        row = _coerce_blocks_until_row(cached_blocks_map.get(PhaseNames.miner_commit_1))
+        if row is not None:
+            start_abs, _end_abs, blocks_until = row
+            if 0 <= blocks_until <= threshold_blocks:
+                return int(start_abs)
+    return None
 
 
 def _is_streaming_timeout_error(error: Exception) -> bool:
@@ -105,7 +209,7 @@ def setup_training(
     tokenizer: PreTrainedTokenizerBase,
     subtensor: bittensor.Subtensor,
     wallet: bittensor.Wallet,
-    current_model_meta: ModelCheckpoint,
+    current_model_meta: ModelCheckpoint | None = None,
 ) -> tuple[
     torch.nn.Module,  # model
     torch.optim.Optimizer,  # inner_optimizer
@@ -113,7 +217,7 @@ def setup_training(
     torch.optim.lr_scheduler.LRScheduler,  # scheduler
     "ExpertManager",  # em
     StatefulDataLoader,
-    dict,  # current model version
+    ModelCheckpoint | None,  # model checkpoint metadata from loader
 ]:
     """
     Build model(s), experts layout, optimizers, scheduler, scaler, and optionally resume from a checkpoint.
@@ -181,7 +285,12 @@ def setup_training(
             expert_group_id=config.task.exp.group_id,
             sample_param_names=sample_names,
         )
-    inner_optimizer = torch.optim.AdamW(trainable_params, lr=config.opt.lr, weight_decay=0.1, betas=(0.9, 0.95))
+    inner_optimizer = torch.optim.AdamW(
+        trainable_params,
+        lr=config.opt.lr,
+        weight_decay=float(config.opt.inner_weight_decay),
+        betas=(float(config.opt.inner_adamw_beta1), float(config.opt.inner_adamw_beta2)),
+    )
 
     # === scheduler === (for inner optimizer)
     logger.debug("init - scheduler")
@@ -210,24 +319,24 @@ def setup_training(
         config, rank=rank, world_size=config.task.exp.data.world_size, tokenizer=tokenizer
     )
 
-    # === load checkpoint (if any) ===
-    logger.debug("init - load checkpoint")
-    resume = False
-
+    # === load miner-local checkpoint (optimizer / scaler / scheduler / dataloader state) ===
+    logger.debug("init - load miner checkpoint state")
     if get_nested_attr(config, "ckpt.resume_from_ckpt", False):
-        latest_checkpoint = select_best_checkpoint(config.ckpt.checkpoint_path, resume=config.ckpt.resume_from_ckpt)
-
-    if get_nested_attr(config, "resume_from_ckpt", False) and resume and latest_checkpoint.path is not None:
-        _ = load_checkpoint(
-            config=config,
-            checkpoint_path=latest_checkpoint.path,
-            inner_optimizer=inner_optimizer,
-            scheduler=scheduler,
-            inner_scaler=inner_scaler,
-            rank=rank,
-            device=device,
-            data_loader=train_dataloader,
+        latest_miner_checkpoint = select_best_checkpoint(
+            primary_dir=config.ckpt.checkpoint_path,
+            resume=config.ckpt.resume_from_ckpt,
         )
+        if latest_miner_checkpoint is not None and latest_miner_checkpoint.path is not None:
+            _ = load_checkpoint(
+                config=config,
+                checkpoint_path=latest_miner_checkpoint.path,
+                inner_optimizer=inner_optimizer,
+                scheduler=scheduler,
+                inner_scaler=inner_scaler,
+                rank=rank,
+                device=device,
+                data_loader=train_dataloader,
+            )
 
     logger.info("setup_training: success!")
     return (
@@ -283,6 +392,13 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
 
     # === mis ===
     device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        if bool(get_nested_attr(config, "model.cuda_allow_tf32", True)):
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        if bool(get_nested_attr(config, "model.cuda_cudnn_benchmark", False)):
+            torch.backends.cudnn.benchmark = True
+
     tokenizer = get_base_tokenizer(config)
 
     # === set up training ===
@@ -315,9 +431,23 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
     )
 
     inner_optimizer.zero_grad()
+    reload_fallback_every = int(get_nested_attr(config, "local_par.reload_check_interval", 1))
+    reload_via_event = bool(get_nested_attr(config, "local_par.reload_on_model_io_event", True))
+    event_watcher = ModelUpdateEventWatcher(model_update_event_path(config))
+    gc_throttle_every = max(1, reload_fallback_every if reload_fallback_every > 0 else 256)
+    batch_loss_every = max(1, int(get_nested_attr(config, "log.batch_loss_log_interval", 25)))
+    local_eval_max_batches = get_nested_attr(config, "log.local_eval_max_batches", None)
+    router_aux_coef = float(get_nested_attr(config, "moe.router_aux_loss_coef", 0.0))
+    last_pre_commit_flush_mc1_start: int | None = None
+    last_pre_commit_phase_poll_mono = 0.0
+    cached_commit_phase = None
+    cached_commit_blocks_map: dict | None = None
     try:
-        start_inner_opt = current_model_meta.inner_opt if current_model_meta is not None else 0
-        
+        start_inner_opt = (
+            int(current_model_meta.inner_opt)  # type: ignore[arg-type]
+            if current_model_meta is not None and current_model_meta.inner_opt is not None
+            else 0
+        )
         for step, batch in enumerate(
             iterable=train_dataloader,
             # start=max(0, current_model_meta.inner_opt) * config.local_par.gradient_accumulation_steps,
@@ -360,9 +490,17 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 with torch.amp.autocast(autocast_device, enabled=amp_enabled, dtype=autocast_dtype):
                     outputs = model(**batch_device)
 
-                    loss = outputs.loss / config.local_par.gradient_accumulation_steps
-                    # aux_loss = outputs.aux_loss / config.local_par.gradient_accumulation_steps if outputs.aux_loss is not None else torch.tensor(0)
-                    aux_loss = torch.tensor(0.0, dtype=torch.float32, device=device)
+                ce_loss = outputs.loss
+                aux_raw = getattr(outputs, "aux_loss", None)
+                if aux_raw is not None and router_aux_coef != 0.0:
+                    total_lm_loss = (ce_loss + router_aux_coef * aux_raw) / config.local_par.gradient_accumulation_steps
+                    aux_scaled = (router_aux_coef * aux_raw) / config.local_par.gradient_accumulation_steps
+                else:
+                    total_lm_loss = ce_loss / config.local_par.gradient_accumulation_steps
+                    aux_scaled = torch.tensor(0.0, dtype=torch.float32, device=device)
+
+                loss = total_lm_loss
+                aux_loss = aux_scaled
 
                 if not torch.isfinite(loss):
                     consecutive_non_finite_batches += 1
@@ -399,26 +537,16 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     gc.collect()
                     continue
                 consecutive_non_finite_batches = 0
-                logger.info("batch loss", loss=outputs.loss.item(), inner_opt_step=inner_opt_step)
+                if step % batch_loss_every == 0:
+                    logger.info("batch loss", loss=float(outputs.loss.detach().item()), inner_opt_step=inner_opt_step)
 
                 loss_batch += loss.item()
-                aux_loss_batch += aux_loss.item()
+                aux_loss_batch += float(aux_loss.detach().item())
 
                 inner_scaler.scale(loss).backward()
 
-                grad_total = sum_model_gradients(model)
-                sample_grads = []
-                for name, param in model.named_parameters():
-                    if param.requires_grad:
-                        p_norm = param.norm().item()
-                        grad_norm = param.grad.norm().item() if param.grad is not None else 0.0
-                        sample_grads.append((name, grad_norm, p_norm))
-                        if len(sample_grads) >= 5:
-                            break
-
-                # === Aggressively free intermediate tensors ===
+                # === Free intermediate tensors ===
                 del loss, aux_loss, batch_device, outputs
-                gc.collect()
 
             # === inner optimizer ===
             if not is_start_step and is_inner_optimizer_step:
@@ -459,7 +587,11 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                     inner_scaler.update()
                     continue
 
-                grad_norm = clip_grad_norm_(grad_params, 1.0, error_if_nonfinite=False)
+                grad_norm = clip_grad_norm_(
+                    grad_params,
+                    float(config.opt.inner_clip_grad_norm),
+                    error_if_nonfinite=False,
+                )
                 grad_norm_value = float(grad_norm.item()) if torch.is_tensor(grad_norm) else float(grad_norm)
                 if not math.isfinite(grad_norm_value):
                     logger.warning("Non-finite grad norm detected; skipping optimizer step", step=step)
@@ -522,9 +654,10 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 total_training_time += training_time
                 training_start_time = None
 
-                # === Clear memory after optimizer step ===
-                gc.collect()
-                torch.cuda.empty_cache()
+                # === Clear memory after optimizer step (throttled — empty_cache syncs the device) ===
+                if inner_opt_step % gc_throttle_every == 0:
+                    gc.collect()
+                    torch.cuda.empty_cache()
 
                 new_model_hash = get_model_hash(model.state_dict(), hex=True)
                 logger.info("Updated model", old_model_hash=old_model_hash, new_model_hash=new_model_hash)
@@ -553,8 +686,14 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 logger.info("(3) Local evaluation")
 
                 try:
+                    _eval_cap = 50 if local_eval_max_batches is None else int(local_eval_max_batches)
                     val_metric = evaluate_model(
-                        rank=rank, step=inner_opt_step, model=model, eval_dataloader=train_dataloader, device=device
+                        inner_opt_step,
+                        model,
+                        train_dataloader,
+                        device,
+                        _eval_cap,
+                        rank,
                     )
 
                 except (FileNotFoundError, ConnectionError, TimeoutError, RuntimeError) as e:
@@ -619,75 +758,113 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                 logger.info("reached barrier, waiting for partial validation and metric logging to complete")
                 # dist.barrier(device_ids=[rank])
 
-            # === save checkpoint ===
-            if (
+            # === save checkpoint (periodic + pre-commit flush before MinerCommit1) ===
+            pre_commit_flush_for: int | None = None
+            if is_inner_optimizer_step and bool(
+                get_nested_attr(config, "ckpt.pre_commit_checkpoint_enabled", True)
+            ):
+                poll_iv = float(
+                    get_nested_attr(config, "ckpt.pre_commit_checkpoint_poll_interval_sec", 12.0)
+                )
+                now_mono = time.monotonic()
+                if now_mono - last_pre_commit_phase_poll_mono >= poll_iv:
+                    last_pre_commit_phase_poll_mono = now_mono
+                    cached_commit_phase = get_phase_from_api(config)
+                    cached_commit_blocks_map = get_blocks_until_next_phase_from_api(config)
+                threshold_b = int(
+                    get_nested_attr(config, "ckpt.pre_commit_checkpoint_blocks_before", 10)
+                )
+                pre_commit_flush_for = _pre_commit_checkpoint_flush_mc1_start_block(
+                    cached_phase=cached_commit_phase,
+                    cached_blocks_map=cached_commit_blocks_map,
+                    threshold_blocks=threshold_b,
+                )
+
+            periodic_ckpt_hit = (
                 is_inner_optimizer_step
                 and config.ckpt.checkpoint_interval is not None
                 and inner_opt_step % config.ckpt.checkpoint_interval == 0
-            ):
-                logger.info("(4) Saving checkpoint")
+            )
+            pre_commit_ckpt_hit = (
+                is_inner_optimizer_step
+                and pre_commit_flush_for is not None
+                and last_pre_commit_flush_mc1_start != pre_commit_flush_for
+            )
 
-                # ckpt_path = os.path.join(
-                #     config.ckpt.checkpoint_path,
-                #     f"globalver_{current_model_meta.global_ver}_inneropt_{inner_opt_step}",
-                # )
-                
-                current_ver = current_model_meta.global_ver if current_model_meta else 0
-
-                ckpt_path = os.path.join(
-                    config.ckpt.checkpoint_path,
-                    f"globalver_{current_ver}_inneropt_{inner_opt_step}",
-                )
-
-                save_checkpoint(
-                    checkpoint_path=ckpt_path,
+            if periodic_ckpt_hit:
+                logger.info("(4) Saving checkpoint (interval)")
+                current_model_meta = save_miner_training_checkpoint_bundle(
+                    config,
+                    rank=rank,
                     model=model,
                     inner_optimizer=inner_optimizer,
                     scheduler=scheduler,
-                    loss=loss_batch.item(),
                     inner_scaler=inner_scaler,
-                    data_loader=train_dataloader,
-                    save_global_state=rank == 0,
-                    rank=rank,
-                    save_model_by_expert_group=True,
+                    train_dataloader=train_dataloader,
                     expert_manager=expert_manager,
-                    strict_sharding=get_nested_attr(config, "ckpt.strict_sharding", False),
-                    active_expert_group_id=config.task.exp.group_id,
+                    current_model_meta=current_model_meta,
+                    inner_opt_step=inner_opt_step,
+                    loss_batch_val=loss_batch.item(),
+                    reason="checkpoint_interval",
                 )
-
-                if config.ckpt.checkpoint_topk is not None:
-                    ckpt_deleted = delete_old_checkpoints(config.ckpt.checkpoint_path, config.ckpt.checkpoint_topk)
-                    if ckpt_deleted:
-                        logger.info(f"Deleted old checkpoints: {ckpt_deleted}")
-
+                if pre_commit_flush_for is not None:
+                    last_pre_commit_flush_mc1_start = pre_commit_flush_for
                 logger.info("reached barrier, waiting for complete checkpoint saving")
-                # dist.barrier(device_ids=[rank])
+            elif pre_commit_ckpt_hit:
+                logger.warning(
+                    "(4b) Saving checkpoint — MinerCommit1 imminent or active (pre-commit window)",
+                    miner_commit1_phase_start_block=pre_commit_flush_for,
+                    inner_opt_step=inner_opt_step,
+                )
+                current_model_meta = save_miner_training_checkpoint_bundle(
+                    config,
+                    rank=rank,
+                    model=model,
+                    inner_optimizer=inner_optimizer,
+                    scheduler=scheduler,
+                    inner_scaler=inner_scaler,
+                    train_dataloader=train_dataloader,
+                    expert_manager=expert_manager,
+                    current_model_meta=current_model_meta,
+                    inner_opt_step=inner_opt_step,
+                    loss_batch_val=loss_batch.item(),
+                    reason="pre_commit_miner_commit_1",
+                )
+                last_pre_commit_flush_mc1_start = pre_commit_flush_for
+                logger.info("reached barrier, waiting for complete checkpoint saving")
 
-            # === reload model ===
-            if is_inner_optimizer_step:
-                logger.info("(5) Reload Model")
+            # === reload model: model_io event (preferred) + optional periodic fallback poll ===
+            event_hit = reload_via_event and event_watcher.new_update_pending()
+            fallback_hit = reload_fallback_every > 0 and (
+                reload_fallback_every == 1 or inner_opt_step % reload_fallback_every == 0
+            )
+            if is_inner_optimizer_step and (event_hit or fallback_hit):
+                logger.debug(
+                    "(5) Reload checkpoint check",
+                    inner_opt_step=inner_opt_step,
+                    event_hit=event_hit,
+                    fallback_hit=fallback_hit,
+                )
 
                 newest_checkpoint = select_best_checkpoint(
                     primary_dir=config.ckpt.validator_checkpoint_path,
                     secondary_dir=config.ckpt.checkpoint_path,
                 )
 
-                if current_model_meta is None or newest_checkpoint > current_model_meta:
+                if newest_checkpoint is not None and (
+                    current_model_meta is None or newest_checkpoint > current_model_meta
+                ):
                     logger.info(
-                        "Should reload model",
+                        "Reloading model from newer checkpoint",
                         newest_checkpoint=newest_checkpoint,
                         current_model_meta=current_model_meta,
                     )
-                    # dist.barrier(device_ids=[rank])  # make sure everything is saved and everyone is ready to load
                     logger.info("freeing cuda memory")
                     free_cuda_models(models=[model], optimizers=[inner_optimizer], devices=[device])
                     logger.info(
                         "restarting model",
                         current_model_meta=current_model_meta,
-                        largest_avail_model=select_best_checkpoint(
-                            primary_dir=config.ckpt.validator_checkpoint_path,
-                            secondary_dir=config.ckpt.checkpoint_path,
-                        ),
+                        largest_avail_model=newest_checkpoint,
                     )
                     (
                         model,
@@ -697,22 +874,26 @@ def train_worker(rank: int, world_size: int, config: MinerConfig) -> None:
                         expert_manager,
                         train_dataloader,
                         current_model_meta,
-                    ) = setup_training(config, rank, device, tokenizer, subtensor, wallet, current_model_meta)
+                    ) = setup_training(
+                        config,
+                        rank,
+                        device,
+                        tokenizer,
+                        subtensor,
+                        wallet,
+                        newest_checkpoint,
+                    )
                 else:
-                    logger.info(
-                        "No need to reload model",
+                    logger.debug(
+                        "No validator checkpoint reload needed",
                         newest_checkpoint=newest_checkpoint,
                         current_model_meta=current_model_meta,
                     )
 
-            # === Clean up ===
+            # === Clean up running loss accumulators ===
             if is_inner_optimizer_step:
-                logger.info("(6) Clean up")
                 loss_batch = torch.tensor(0, dtype=torch.float32, device=device)
                 aux_loss_batch = torch.tensor(0, dtype=torch.float32, device=device)
-                gc.collect()
-                torch.cuda.empty_cache()
-                logger.info("Clean up completed")
 
         logger.info("used up train dataloader, rebuilding for next epoch")
         train_dataloader = get_dataloader(
